@@ -74,6 +74,10 @@ private final class MacPhasedScrollCapture: NSObject {
     // DockControl's WindowServer layout is private. Restrict its use to the
     // OS family on which these fields were observed in the companion prototype.
     private static let dockEventType: UInt32 = 30
+    private static let rawEventType = CGEventField(rawValue: 55)
+    private static let gestureEventMask = (28...34).reduce(CGEventMask(0)) { mask, type in
+        mask | (CGEventMask(1) << type)
+    }
     private static let dockSubtype = CGEventField(rawValue: 110)
     private static let dockAxis = CGEventField(rawValue: 123)
     private static let dockProgress = CGEventField(rawValue: 124)
@@ -178,7 +182,7 @@ private final class MacPhasedScrollCapture: NSObject {
     private func handle(_ event: NSEvent) -> NSEvent? {
         guard let view = view, let window = view.window, window.isKeyWindow,
               NSApplication.shared.isActive, window.attachedSheet == nil,
-              event.window === window, event.hasPreciseScrollingDeltas,
+              (event.window == nil || event.window === window), event.hasPreciseScrollingDeltas,
               let token = token, let channel = channel else { return event }
         if IsSecureEventInputEnabled() {
             resetTransaction()
@@ -191,7 +195,10 @@ private final class MacPhasedScrollCapture: NSObject {
 
         if phase == .began {
             resetTransaction()
-            transaction = isRemotePoint(event.locationInWindow, view: view)
+            let point = event.window == nil
+                ? window.convertPoint(fromScreen: NSEvent.mouseLocation)
+                : event.locationInWindow
+            transaction = isRemotePoint(point, view: view)
                 ? .remote : .local
         }
 
@@ -294,15 +301,17 @@ private final class MacPhasedScrollCapture: NSObject {
     private func startDockSwipe() {
         let version = ProcessInfo.processInfo.operatingSystemVersion
         guard version.majorVersion == 27, version.minorVersion == 2 else { return }
-        let mask: CGEventMask = 1 << Self.dockEventType
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-            eventsOfInterest: mask, callback: { _, type, event, context in
+            eventsOfInterest: Self.gestureEventMask, callback: { _, type, event, context in
                 guard let context = context else { return Unmanaged.passUnretained(event) }
                 let capture = Unmanaged<MacPhasedScrollCapture>.fromOpaque(context).takeUnretainedValue()
                 return capture.handleDockSwipe(type, event: event) ? nil : Unmanaged.passUnretained(event)
             }, userInfo: Unmanaged.passUnretained(self).toOpaque()
-        ) else { return }
+        ) else {
+            NSLog("[RustDesk] macOS remote swipe event tap could not be created")
+            return
+        }
         guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
             CFMachPortInvalidate(tap)
             return
@@ -327,7 +336,17 @@ private final class MacPhasedScrollCapture: NSObject {
     }
 
     private func handleDockSwipe(_ type: CGEventType, event: CGEvent) -> Bool {
-        guard dockTap != nil, type.rawValue == Self.dockEventType,
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            dockSwipe = nil
+            if let tap = dockTap {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return false
+        }
+        // The WindowServer can deliver DockControl through a gesture alias.
+        let rawType = Self.rawEventType.map { event.getIntegerValueField($0) }
+        guard dockTap != nil,
+              type.rawValue == Self.dockEventType || rawType == Int64(Self.dockEventType),
               let view = view, let window = view.window, window.isKeyWindow,
               NSApplication.shared.isActive, window.attachedSheet == nil,
               let token = token,

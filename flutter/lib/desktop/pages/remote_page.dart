@@ -353,7 +353,6 @@ class _RemotePageState extends State<RemotePage>
     if (_macFullRemoteMode.value != _MacFullRemoteMode.active ||
         !_isMacOSKeyboardContextActive ||
         !_macFullRemoteCanStart ||
-        !_cursorOverImage.value ||
         _blockableOverlayState.middleBlocked.isTrue) {
       scroll.update(enabled: false, canvas: null);
       return;
@@ -366,10 +365,11 @@ class _RemotePageState extends State<RemotePage>
           _macFullRemoteMode.value != _MacFullRemoteMode.active ||
           !_isMacOSKeyboardContextActive ||
           !_macFullRemoteCanStart ||
-          !_cursorOverImage.value ||
           _blockableOverlayState.middleBlocked.isTrue) {
         return;
       }
+      // AppKit hit-tests each gesture against the canvas and toolbar. A
+      // fullscreen transition may not issue a Flutter pointer-enter event.
       final canvas = _macPhasedScrollCanvasKey.currentContext?.findRenderObject();
       final toolbar = _macFullRemoteToolbarBounds;
       scroll.update(
@@ -1271,6 +1271,7 @@ class _RemotePageState extends State<RemotePage>
           stateGlobal.getInputSource(force: true);
           _syncMacOSKeyboardGrab(
               reassert: !isInputSourceFlutter, allowInactiveLifecycle: true);
+          _updateMacPhasedScroll();
         } else if (!_rawKeyFocusNode.hasFocus) {
           _rawKeyFocusNode.requestFocus();
         }

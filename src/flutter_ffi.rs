@@ -262,6 +262,30 @@ pub fn session_get_toggle_option(session_id: SessionID, arg: String) -> Option<b
 }
 
 pub fn session_get_toggle_option_sync(session_id: SessionID, arg: String) -> SyncReturn<bool> {
+    if arg == "macos-phased-scroll-v1" {
+        #[cfg(target_os = "macos")]
+        return SyncReturn(sessions::get_session_by_session_id(&session_id).is_some_and(|session| {
+            session.is_default() && session.lc.read().unwrap().supports_macos_phased_scroll()
+        }));
+        #[cfg(not(target_os = "macos"))]
+        return SyncReturn(false);
+    }
+    if arg == "macos-desktop-actions-v1" {
+        #[cfg(target_os = "macos")]
+        return SyncReturn(sessions::get_session_by_session_id(&session_id).is_some_and(|session| {
+            session.is_default() && session.lc.read().unwrap().supports_macos_desktop_actions()
+        }));
+        #[cfg(not(target_os = "macos"))]
+        return SyncReturn(false);
+    }
+    if arg == "macos-pinch-v1" {
+        #[cfg(target_os = "macos")]
+        return SyncReturn(sessions::get_session_by_session_id(&session_id).is_some_and(|session| {
+            session.is_default() && session.lc.read().unwrap().supports_macos_pinch()
+        }));
+        #[cfg(not(target_os = "macos"))]
+        return SyncReturn(false);
+    }
     let res = session_get_toggle_option(session_id, arg) == Some(true);
     SyncReturn(res)
 }
@@ -306,6 +330,9 @@ pub fn will_session_close_close_session(session_id: SessionID) -> SyncReturn<boo
 }
 
 pub fn session_close(session_id: SessionID) {
+    // Drop the window's transient input mode while its exact peer is still resolvable.
+    #[cfg(target_os = "macos")]
+    crate::keyboard::client::set_macos_full_remote_mode(session_id, "off");
     if let Some(session) = sessions::remove_session_by_session_id(&session_id) {
         crate::keyboard::shortcuts::clear_session_state(&session_id);
         // `release_remote_keys` is not required for mobile platforms in common cases.
@@ -404,6 +431,13 @@ pub fn session_get_flutter_option(session_id: SessionID, k: String) -> Option<St
 
 pub fn session_set_flutter_option(session_id: SessionID, k: String, v: String) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        #[cfg(target_os = "macos")]
+        if k == "macos-full-remote-mode" {
+            if session.is_default() {
+                crate::keyboard::client::set_macos_full_remote_mode(session_id, &v);
+            }
+            return;
+        }
         session.save_flutter_option(k, v);
     }
 }
@@ -669,6 +703,8 @@ pub fn session_enter_or_leave(_session_id: SessionID, _enter: bool) -> SyncRetur
         // Use the full per-window UUID (not lc.session_id which is per-connection)
         // so that two windows viewing the same peer get distinct grab owners.
         let window_id = _session_id.as_u128();
+        #[cfg(target_os = "macos")]
+        let _enter = _enter && crate::keyboard::client::macos_session_allows_keyboard(&session);
         if _enter {
             set_cur_session_id_(_session_id, &keyboard_mode);
             crate::keyboard::client::change_grab_status(
@@ -1990,6 +2026,24 @@ pub fn session_send_pointer(session_id: SessionID, msg: String) {
 /// legitimate mouse events may be silently dropped by the early-return logic below.
 pub fn session_send_mouse(session_id: SessionID, msg: String) {
     if let Ok(m) = serde_json::from_str::<HashMap<String, String>>(&msg) {
+        match m.get("type").map(String::as_str) {
+            Some("mac_scroll" | "mac_scroll_cancel") => {
+                #[cfg(target_os = "macos")]
+                let _ = send_macos_phased_scroll(session_id, &m);
+                return;
+            }
+            Some("mac_desktop_action") => {
+                #[cfg(target_os = "macos")]
+                let _ = send_macos_desktop_action(session_id, &m);
+                return;
+            }
+            Some("mac_pinch" | "mac_pinch_cancel") => {
+                #[cfg(target_os = "macos")]
+                let _ = send_macos_pinch(session_id, &m);
+                return;
+            }
+            _ => {}
+        }
         // Relative mouse mode marker validation (Flutter-only).
         // This only validates and filters markers; the server tracks per-connection
         // relative-movement processing state but not mode activation/deactivation.
@@ -2090,6 +2144,124 @@ pub fn session_send_mouse(session_id: SessionID, msg: String) {
             session.send_mouse(mask, x, y, alt, ctrl, shift, command);
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_remote_input_session(
+    session_id: SessionID,
+    require_active: bool,
+) -> Option<flutter::FlutterSession> {
+    if require_active && !crate::keyboard::client::is_macos_full_remote_mode_active(&session_id) {
+        return None;
+    }
+    let session = sessions::get_session_by_session_id(&session_id)?;
+    if !crate::keyboard::client::macos_session_allows_keyboard(&session) {
+        return None;
+    }
+    Some(session)
+}
+
+#[cfg(target_os = "macos")]
+fn send_macos_phased_scroll(session_id: SessionID, fields: &HashMap<String, String>) -> Option<()> {
+    use base::message_proto::{MacScrollEvent, MacScrollPhase, PointerDeviceEvent};
+    use hbb_common::protobuf::Enum;
+
+    let cancel = fields.get("type")?.as_str() == "mac_scroll_cancel";
+    let session = macos_remote_input_session(session_id, !cancel)?;
+    let reverse = {
+        let lc = session.lc.read().unwrap();
+        if !lc.supports_macos_phased_scroll() {
+            return None;
+        }
+        lc.reverse_mouse_wheel == "Y"
+    };
+
+    let scroll = if cancel {
+        MacScrollEvent {
+            phase: MacScrollPhase::MacScrollCancelled.into(),
+            ..Default::default()
+        }
+    } else {
+        let delta = |key: &str| {
+            let value = fields.get(key)?.parse::<f64>().ok()?;
+            ((-4096.0..=4096.0).contains(&value)).then_some(if reverse { -value } else { value })
+        };
+        let phase = |key: &str| MacScrollPhase::from_i32(fields.get(key)?.parse().ok()?);
+        MacScrollEvent {
+            delta_x: delta("delta_x")?,
+            delta_y: delta("delta_y")?,
+            phase: phase("phase")?.into(),
+            momentum_phase: phase("momentum_phase")?.into(),
+            ..Default::default()
+        }
+    };
+    let mut event = PointerDeviceEvent::new();
+    event.set_mac_scroll_event(scroll);
+    crate::client::send_pointer_device_event(
+        event,
+        !cancel && fields.contains_key("alt"),
+        !cancel && fields.contains_key("ctrl"),
+        !cancel && fields.contains_key("shift"),
+        !cancel && fields.contains_key("command"),
+        session.as_ref(),
+    );
+    Some(())
+}
+
+#[cfg(target_os = "macos")]
+fn send_macos_desktop_action(session_id: SessionID, fields: &HashMap<String, String>) -> Option<()> {
+    use base::message_proto::{MacDesktopAction, MacDesktopActionEvent, PointerDeviceEvent};
+
+    let session = macos_remote_input_session(session_id, true)?;
+    if !session.lc.read().unwrap().supports_macos_desktop_actions() {
+        return None;
+    }
+    let action = match fields.get("action")?.as_str() {
+        "space_left" => MacDesktopAction::MacDesktopPreviousSpace,
+        "space_right" => MacDesktopAction::MacDesktopNextSpace,
+        "mission_control" => MacDesktopAction::MacDesktopMissionControl,
+        "app_expose" => MacDesktopAction::MacDesktopAppExpose,
+        _ => return None,
+    };
+    let mut event = PointerDeviceEvent::new();
+    event.set_mac_desktop_action(MacDesktopActionEvent {
+        action: action.into(),
+        ..Default::default()
+    });
+    crate::client::send_pointer_device_event(event, false, false, false, false, session.as_ref());
+    Some(())
+}
+
+#[cfg(target_os = "macos")]
+fn send_macos_pinch(session_id: SessionID, fields: &HashMap<String, String>) -> Option<()> {
+    use base::message_proto::{MacPinchEvent, MacPinchPhase, PointerDeviceEvent};
+    use hbb_common::protobuf::Enum;
+
+    let cancel = fields.get("type")?.as_str() == "mac_pinch_cancel";
+    let session = macos_remote_input_session(session_id, !cancel)?;
+    if !session.lc.read().unwrap().supports_macos_pinch() {
+        return None;
+    }
+    let (delta, phase) = if cancel {
+        (0.0, MacPinchPhase::MacPinchCancelled)
+    } else {
+        let delta = fields.get("delta")?.parse::<f64>().ok()?;
+        let phase = MacPinchPhase::from_i32(fields.get("phase")?.parse().ok()?)?;
+        match phase {
+            MacPinchPhase::MacPinchChanged if delta > -1.0 && delta <= 1.0 && delta != 0.0 => {}
+            MacPinchPhase::MacPinchBegan | MacPinchPhase::MacPinchEnded if delta == 0.0 => {}
+            _ => return None,
+        }
+        (delta, phase)
+    };
+    let mut event = PointerDeviceEvent::new();
+    event.set_mac_pinch_event(MacPinchEvent {
+        delta,
+        phase: phase.into(),
+        ..Default::default()
+    });
+    crate::client::send_pointer_device_event(event, false, false, false, false, session.as_ref());
+    Some(())
 }
 
 pub fn session_restart_remote_device(session_id: SessionID) {

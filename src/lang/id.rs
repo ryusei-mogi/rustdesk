@@ -834,5 +834,16 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Enable Unicode input", "Aktifkan input Unicode"),
         ("unicode-input-tip", "Tangkap teks Unicode yang dikirim oleh alat seperti KeePassXC Auto-Type. Memerlukan sumber input 1."),
         ("Remote terminal access requires an active desktop session", "Akses terminal jarak jauh memerlukan sesi desktop yang aktif"),
+        ("Start full remote control", ""),
+        ("Return to this Mac", ""),
+        ("Resume remote control", ""),
+        ("Remote desktop actions", ""),
+        ("Previous desktop", ""),
+        ("Next desktop", ""),
+        ("Mission Control", ""),
+        ("App Exposé", ""),
+        ("Entering full screen", ""),
+        ("Remote control active", ""),
+        ("Local input active", ""),
     ].iter().cloned().collect();
 }

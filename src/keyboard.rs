@@ -100,6 +100,10 @@ pub mod client {
     #[derive(Default)]
     struct GrabOwnerState {
         owner: Option<u128>,
+        #[cfg(all(feature = "flutter", target_os = "macos"))]
+        full_remote_modes: HashMap<u128, bool>,
+        #[cfg(all(feature = "flutter", target_os = "macos"))]
+        released_macos_keys: std::collections::HashSet<Key>,
         #[cfg(windows)]
         unicode_packet: UnicodePacket,
         last_grab: Option<std::time::Instant>,
@@ -167,6 +171,7 @@ pub mod client {
         }
         // Serialize transitions so a stale `Wait` from a previous owner cannot
         // clobber a fresh `Run` from a different session window.
+        #[cfg(not(all(feature = "flutter", target_os = "macos")))]
         let mut release_after_unlock = None;
         #[cfg(target_os = "linux")]
         let mut run_grab_after_unlock = None;
@@ -176,6 +181,10 @@ pub mod client {
         match state {
             GrabState::Ready => {}
             GrabState::Run => {
+                #[cfg(all(feature = "flutter", target_os = "macos"))]
+                if gs.full_remote_modes.get(&session_id) == Some(&false) {
+                    return;
+                }
                 #[cfg(windows)]
                 update_grab_get_key_name(keyboard_mode);
 
@@ -201,6 +210,11 @@ pub mod client {
                         .map_or("none".to_string(), |id| format!("0x{:x}", id)),
                     keyboard_mode,
                 );
+
+                #[cfg(all(feature = "flutter", target_os = "macos"))]
+                if let Some(previous) = gs.owner {
+                    release_macos_keys(&mut gs, SessionID::from_u128(previous));
+                }
 
                 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
                 KEYBOARD_HOOKED.store(true, Ordering::SeqCst);
@@ -308,7 +322,12 @@ pub mod client {
                 }
                 gs.last_grab = None;
                 gs.deferred_pending = false;
-                release_after_unlock = Some(take_remote_keys());
+                #[cfg(all(feature = "flutter", target_os = "macos"))]
+                release_macos_keys(&mut gs, SessionID::from_u128(session_id));
+                #[cfg(not(all(feature = "flutter", target_os = "macos")))]
+                {
+                    release_after_unlock = Some(take_remote_keys());
+                }
                 #[cfg(target_os = "linux")]
                 {
                     disable_after_unlock = true;
@@ -326,9 +345,216 @@ pub mod client {
                 apply_run_grab_if_owner(session_id, disable_first);
             }
         }
+        #[cfg(not(all(feature = "flutter", target_os = "macos")))]
         if let Some(to_release) = release_after_unlock {
             release_remote_keys_for_events(keyboard_mode, to_release);
         }
+    }
+
+    #[cfg(all(feature = "flutter", target_os = "macos"))]
+    pub(crate) fn set_macos_full_remote_mode(session_id: SessionID, mode: &str) {
+        let id = session_id.as_u128();
+        let mut gs = GRAB_STATE.lock().unwrap();
+        match mode {
+            "active" => {
+                if let Some(previous) = gs.owner {
+                    if previous != id && gs.full_remote_modes.get(&previous) == Some(&true) {
+                        release_macos_grab(&mut gs, previous);
+                    }
+                }
+                gs.full_remote_modes
+                    .values_mut()
+                    .for_each(|active| *active = false);
+                gs.full_remote_modes.insert(id, true);
+            }
+            "paused" => {
+                gs.full_remote_modes.insert(id, false);
+                release_macos_grab(&mut gs, id);
+            }
+            "off" => {
+                if gs.full_remote_modes.remove(&id).is_some() {
+                    release_macos_grab(&mut gs, id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(all(feature = "flutter", target_os = "macos"))]
+    pub(crate) fn is_macos_full_remote_mode_active(session_id: &SessionID) -> bool {
+        GRAB_STATE
+            .lock()
+            .unwrap()
+            .full_remote_modes
+            .get(&session_id.as_u128())
+            == Some(&true)
+    }
+
+    #[cfg(all(feature = "flutter", target_os = "macos"))]
+    pub(crate) fn macos_session_allows_keyboard(session: &flutter::FlutterSession) -> bool {
+        session.is_default()
+            && *session.server_keyboard_enabled.read().unwrap()
+            && !session.lc.read().unwrap().get_toggle_option("view-only")
+    }
+
+    #[cfg(all(test, feature = "flutter", target_os = "macos"))]
+    #[test]
+    fn macos_full_remote_ignores_stale_keyboard_events_from_the_previous_session() {
+        let first = SessionID::from_u128(1);
+        let second = SessionID::from_u128(2);
+        let owner = || GRAB_STATE.lock().unwrap().owner;
+        let rdev_was_enabled = IS_RDEV_ENABLED.swap(true, Ordering::SeqCst);
+
+        set_macos_full_remote_mode(first, "active");
+        change_grab_status(GrabState::Run, "map", first.as_u128());
+        assert_eq!(owner(), Some(first.as_u128()));
+
+        set_macos_full_remote_mode(second, "active");
+        assert_eq!(owner(), None);
+        change_grab_status(GrabState::Run, "map", second.as_u128());
+        assert!(!is_macos_full_remote_mode_active(&first));
+        assert!(is_macos_full_remote_mode_active(&second));
+
+        change_grab_status(GrabState::Wait, "map", first.as_u128());
+        change_grab_status(GrabState::Run, "map", first.as_u128());
+        set_macos_full_remote_mode(first, "off");
+        assert_eq!(owner(), Some(second.as_u128()));
+        assert!(KEYBOARD_HOOKED.load(Ordering::SeqCst));
+
+        set_macos_full_remote_mode(second, "paused");
+        assert_eq!(owner(), None);
+        assert!(!is_macos_full_remote_mode_active(&second));
+        assert!(!KEYBOARD_HOOKED.load(Ordering::SeqCst));
+
+        change_grab_status(GrabState::Run, "map", first.as_u128());
+        assert_eq!(owner(), Some(first.as_u128()));
+        let key = Key::KeyJ;
+        let event = Event {
+            time: std::time::SystemTime::UNIX_EPOCH,
+            unicode: None,
+            event_type: EventType::KeyPress(key),
+            platform_code: 0,
+            position_code: 0,
+            usb_hid: 0,
+            extra_data: 0,
+        };
+        // No UI session is registered for this test owner. The next key must
+        // go back to the local Mac and clear that stale ownership.
+        assert_eq!(
+            handle_macos_grabbed_key(event.clone(), key, true, &std::cell::Cell::new(false)),
+            Some(event)
+        );
+        assert_eq!(owner(), None);
+        assert!(!KEYBOARD_HOOKED.load(Ordering::SeqCst));
+        set_macos_full_remote_mode(second, "off");
+        IS_RDEV_ENABLED.store(rdev_was_enabled, Ordering::SeqCst);
+    }
+
+    #[cfg(all(feature = "flutter", target_os = "macos"))]
+    fn release_macos_grab(gs: &mut GrabOwnerState, id: u128) {
+        if gs.owner == Some(id) {
+            KEYBOARD_HOOKED.store(false, Ordering::SeqCst);
+            gs.owner = None;
+            gs.last_grab = None;
+            gs.deferred_pending = false;
+            release_macos_keys(gs, SessionID::from_u128(id));
+        }
+    }
+
+    #[cfg(all(feature = "flutter", target_os = "macos"))]
+    fn release_macos_keys(gs: &mut GrabOwnerState, session_id: SessionID) {
+        let pending = take_remote_keys();
+        gs.released_macos_keys.extend(pending.keys().copied());
+        let Some(session) = flutter::sessions::get_session_by_session_id(&session_id) else {
+            for (key, mut event) in pending {
+                event.event_type = EventType::KeyRelease(key);
+                update_modifiers_state(&event);
+            }
+            return;
+        };
+        let keyboard_mode = get_keyboard_mode_enum(&session.get_keyboard_mode());
+        let peer = session.peer_platform();
+        let to_remote = peer.to_lowercase();
+        let emit = |event: &Event| {
+            for key_event in event_to_key_events(to_remote.clone(), event, keyboard_mode, None) {
+                session.send_key_event(&key_event);
+            }
+        };
+        for (key, mut event) in pending {
+            if shortcuts::release_modifier_on_leave_for_session(&session_id, key) {
+                continue;
+            }
+            event.event_type = EventType::KeyRelease(key);
+            emit(&event);
+            // Preserve the extra Alt release used to clear the Windows menu.
+            if peer == "Windows" && matches!(key, Key::Alt | Key::AltGr) {
+                event.event_type = EventType::KeyPress(key);
+                emit(&event);
+                event.event_type = EventType::KeyRelease(key);
+                emit(&event);
+            }
+        }
+    }
+
+    #[cfg(all(feature = "flutter", target_os = "macos"))]
+    pub(super) fn handle_macos_grabbed_key(
+        event: Event,
+        key: Key,
+        is_press: bool,
+        escape_swallowed: &std::cell::Cell<bool>,
+    ) -> Option<Event> {
+        if key == Key::Escape && escape_swallowed.get() {
+            escape_swallowed.set(is_press);
+            return None;
+        }
+        let mut gs = GRAB_STATE.lock().unwrap();
+        let session = gs.owner.and_then(|owner| {
+            let session_id = SessionID::from_u128(owner);
+            flutter::sessions::get_session_by_session_id(&session_id)
+                .filter(macos_session_allows_keyboard)
+                .map(|session| (owner, session_id, session))
+        });
+        let Some((owner, session_id, session)) = session else {
+            if let Some(owner) = gs.owner {
+                release_macos_grab(&mut gs, owner);
+            }
+            if !is_press {
+                gs.released_macos_keys.remove(&key);
+            }
+            return Some(event);
+        };
+        // A key we released on the old peer still owes its physical key-up.
+        // Don't send that key or its repeats into a new window.
+        if gs.released_macos_keys.contains(&key) {
+            if !is_press {
+                gs.released_macos_keys.remove(&key);
+            }
+            return None;
+        }
+        if key == Key::Escape
+            && is_press
+            && gs.full_remote_modes.get(&owner) == Some(&true)
+            && !TO_RELEASE.lock().unwrap().contains_key(&key)
+            && macos_release_modifiers_pressed()
+        {
+            escape_swallowed.set(true);
+            gs.full_remote_modes.insert(owner, false);
+            release_macos_grab(&mut gs, owner);
+            drop(gs);
+            flutter::push_session_event(&session_id, "exit_macos_full_remote_mode", vec![]);
+            return None;
+        }
+        if super::should_block_relative_mouse_shortcut(key, is_press) {
+            return None;
+        }
+        process_event_with_session(
+            &session.get_keyboard_mode(),
+            &event,
+            None,
+            &session,
+            session_id,
+        );
+        (!is_press).then_some(event)
     }
 
     #[cfg(windows)]
@@ -689,6 +915,30 @@ fn should_block_relative_mouse_shortcut(key: Key, is_press: bool) -> bool {
     false
 }
 
+#[cfg(all(feature = "flutter", target_os = "macos"))]
+fn macos_release_modifiers_pressed() -> bool {
+    use core_graphics::event_source::CGEventSourceStateID;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceFlagsState(state_id: CGEventSourceStateID) -> u64;
+    }
+    // Read physical modifiers, not the remote modifier cache. Releases and
+    // local toolbar focus may have reset that cache while a key is still held.
+    macos_release_flags_match(unsafe { CGEventSourceFlagsState(CGEventSourceStateID::HIDSystemState) })
+}
+
+#[cfg(all(feature = "flutter", target_os = "macos"))]
+fn macos_release_flags_match(flags: u64) -> bool {
+    use core_graphics::event::CGEventFlags;
+
+    let required = CGEventFlags::CGEventFlagControl
+        | CGEventFlags::CGEventFlagAlternate
+        | CGEventFlags::CGEventFlagShift;
+    let mask = required | CGEventFlags::CGEventFlagCommand;
+    flags & mask.bits() == required.bits()
+}
+
 fn start_grab_loop() {
     #[cfg(windows)]
     client::set_unicode_input_enabled(
@@ -697,6 +947,8 @@ fn start_grab_loop() {
     std::env::set_var("KEYBOARD_ONLY", "y");
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     std::thread::spawn(move || {
+        #[cfg(all(feature = "flutter", target_os = "macos"))]
+        let escape_swallowed = std::cell::Cell::new(false);
         let try_handle_keyboard = move |event: Event, key: Key, is_press: bool| -> Option<Event> {
             #[cfg(windows)]
             if crate::platform::windows::keyboard::is_unicode_packet(&event) {
@@ -717,20 +969,21 @@ fn start_grab_loop() {
             let _scan_code = event.position_code;
             let _code = event.platform_code as KeyCode;
 
-            #[cfg(feature = "flutter")]
-            if should_block_relative_mouse_shortcut(key, is_press) {
-                return None;
-            }
+            #[cfg(all(feature = "flutter", target_os = "macos"))]
+            let res = client::handle_macos_grabbed_key(event, key, is_press, &escape_swallowed);
 
-            let res = if KEYBOARD_HOOKED.load(Ordering::SeqCst) {
-                client::process_event(&get_keyboard_mode(), &event, None);
-                if is_press {
-                    None
+            #[cfg(not(all(feature = "flutter", target_os = "macos")))]
+            let res = {
+                #[cfg(feature = "flutter")]
+                if should_block_relative_mouse_shortcut(key, is_press) {
+                    return None;
+                }
+                if KEYBOARD_HOOKED.load(Ordering::SeqCst) {
+                    client::process_event(&get_keyboard_mode(), &event, None);
+                    (!is_press).then_some(event)
                 } else {
                     Some(event)
                 }
-            } else {
-                Some(event)
             };
 
             #[cfg(target_os = "windows")]
@@ -1786,6 +2039,29 @@ impl UnicodePacket {
 #[cfg(test)]
 mod tests {
     use super::UnicodePacket;
+
+    #[cfg(all(feature = "flutter", target_os = "macos"))]
+    #[test]
+    fn macos_emergency_release_requires_control_option_shift_without_command() {
+        use core_graphics::event::CGEventFlags;
+
+        let modifiers = [
+            CGEventFlags::CGEventFlagControl,
+            CGEventFlags::CGEventFlagAlternate,
+            CGEventFlags::CGEventFlagShift,
+        ];
+        let required = modifiers.iter().fold(0, |flags, key| flags | key.bits());
+        assert!(super::macos_release_flags_match(required));
+        assert!(super::macos_release_flags_match(
+            required | CGEventFlags::CGEventFlagAlphaShift.bits()
+        ));
+        assert!(!super::macos_release_flags_match(
+            required | CGEventFlags::CGEventFlagCommand.bits()
+        ));
+        for missing in modifiers {
+            assert!(!super::macos_release_flags_match(required & !missing.bits()));
+        }
+    }
 
     #[test]
     fn unicode_packets_preserve_bmp_and_surrogate_pairs() {

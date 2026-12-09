@@ -1,4 +1,5 @@
 import Cocoa
+import Carbon
 import AVFoundation
 import FlutterMacOS
 import desktop_multi_window
@@ -33,6 +34,344 @@ class RelativeMouseState {
     var accumulatedDeltaY: CGFloat = 0
 
     private init() {}
+}
+
+// Keep one phased scroll recipient on the AppKit main thread. A trackpad
+// transaction keeps its initial destination through the momentum tail.
+private final class MacPhasedScrollCapture: NSObject {
+    static let shared = MacPhasedScrollCapture()
+
+    private enum Transaction {
+        case local, remote, remoteAwaitingMomentum
+    }
+
+    private enum Phase: Int {
+        case none = 0, began, changed, ended, cancelled, mayBegin
+
+        init(_ phase: NSEvent.Phase) {
+            if phase.contains(.cancelled) { self = .cancelled }
+            else if phase.contains(.ended) { self = .ended }
+            else if phase.contains(.began) { self = .began }
+            else if phase.contains(.changed) || phase.contains(.stationary) { self = .changed }
+            else if phase.contains(.mayBegin) { self = .mayBegin }
+            else { self = .none }
+        }
+    }
+
+    private weak var view: NSView?
+    private var token: String?
+    private var channel: FlutterMethodChannel?
+    private var monitor: Any?
+    private var pinchMonitor: Any?
+    private var remotePinchActive = false
+    private var canvas: CGRect = .zero
+    private var excluded: [CGRect] = []
+    private var transaction: Transaction?
+    private var dockTap: CFMachPort?
+    private var dockSource: CFRunLoopSource?
+    private var dockSwipe: (axis: Int64, progress: Double)?
+
+    // DockControl's WindowServer layout is private. Restrict its use to the
+    // OS family on which these fields were observed in the companion prototype.
+    private static let dockEventType: UInt32 = 30
+    private static let dockSubtype = CGEventField(rawValue: 110)
+    private static let dockAxis = CGEventField(rawValue: 123)
+    private static let dockProgress = CGEventField(rawValue: 124)
+    private static let dockPhase = CGEventField(rawValue: 132)
+
+    private override init() {
+        super.init()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(windowDidResignKey(_:)),
+            name: NSWindow.didResignKeyNotification, object: nil
+        )
+    }
+
+    @objc private func windowDidResignKey(_ notification: Notification) {
+        guard let window = view?.window, notification.object as? NSWindow === window else { return }
+        resetTransaction()
+        resetPinch()
+        dockSwipe = nil
+    }
+
+    func configure(_ call: FlutterMethodCall, channel: FlutterMethodChannel, view: NSView?) -> Bool {
+        guard let args = call.arguments as? [String: Any],
+              let token = args["token"] as? String else { return false }
+        if call.method == "disableMacPhasedScroll" {
+            guard self.token == token, self.view === view else { return true }
+            stop()
+            return true
+        }
+        guard let view = view, view.window != nil,
+              let canvas = Self.rect(args["canvas"]),
+              let wantsScroll = args["scroll"] as? Bool,
+              let wantsPinch = args["pinch"] as? Bool,
+              let wantsDesktopActions = args["desktop_actions"] as? Bool,
+              let bounds = args["excluded"] as? [Any], bounds.count <= 40 else {
+            if self.token == token { stop() }
+            return false
+        }
+        let excluded = bounds.compactMap(Self.rect)
+        guard excluded.count == bounds.count else {
+            if self.token == token { stop() }
+            return false
+        }
+        if self.token != token || self.view !== view {
+            stop()
+        }
+
+        if wantsScroll && monitor == nil {
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+                guard let self = self else { return event }
+                return self.handle(event)
+            }
+        }
+        if !wantsScroll { stopScroll() }
+        if wantsPinch && pinchMonitor == nil {
+            pinchMonitor = NSEvent.addLocalMonitorForEvents(matching: .magnify) { [weak self] event in
+                guard let self = self else { return event }
+                return self.handlePinch(event)
+            }
+        }
+        if !wantsPinch { stopPinch() }
+        if wantsDesktopActions && dockTap == nil { startDockSwipe() }
+        if !wantsDesktopActions { stopDockSwipe() }
+        guard monitor != nil || pinchMonitor != nil || dockTap != nil else { return false }
+        self.view = view
+        self.token = token
+        self.channel = channel
+        self.canvas = canvas
+        self.excluded = excluded
+        return true
+    }
+
+    private static func rect(_ value: Any?) -> CGRect? {
+        guard let numbers = value as? [NSNumber], numbers.count == 4 else { return nil }
+        let coordinates = numbers.map(\.doubleValue)
+        guard coordinates.allSatisfy(\.isFinite),
+              coordinates[2] > 0, coordinates[3] > 0 else { return nil }
+        return CGRect(x: coordinates[0], y: coordinates[1], width: coordinates[2], height: coordinates[3])
+    }
+
+    private func stop() {
+        stopScroll()
+        stopPinch()
+        stopDockSwipe()
+        token = nil
+        view = nil
+        channel = nil
+    }
+
+    private func stopScroll() {
+        resetTransaction()
+        if let monitor = monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+    }
+
+    private func resetTransaction() {
+        if transaction == .remote || transaction == .remoteAwaitingMomentum, let token = token {
+            channel?.invokeMethod("cancelMacPhasedScroll", arguments: ["token": token])
+        }
+        transaction = nil
+    }
+
+    private func handle(_ event: NSEvent) -> NSEvent? {
+        guard let view = view, let window = view.window, window.isKeyWindow,
+              NSApplication.shared.isActive, window.attachedSheet == nil,
+              event.window === window, event.hasPreciseScrollingDeltas,
+              let token = token, let channel = channel else { return event }
+        if IsSecureEventInputEnabled() {
+            resetTransaction()
+            return event
+        }
+
+        let phase = Phase(event.phase)
+        let momentum = Phase(event.momentumPhase)
+        if phase == .mayBegin || (phase == .none && momentum == .none) { return event }
+
+        if phase == .began {
+            resetTransaction()
+            transaction = isRemotePoint(event.locationInWindow, view: view)
+                ? .remote : .local
+        }
+
+        guard transaction == .remote || transaction == .remoteAwaitingMomentum else { return event }
+        if phase == .cancelled {
+            resetTransaction()
+            return nil
+        }
+        // Between finger lift and momentum start, ignore unrelated unowned physical motion.
+        if transaction == .remoteAwaitingMomentum && momentum == .none { return event }
+
+        let x = Double(event.scrollingDeltaX)
+        let y = Double(event.scrollingDeltaY)
+        if !x.isFinite || !y.isFinite {
+            resetTransaction()
+            return nil
+        }
+        let flags = event.modifierFlags
+        channel.invokeMethod("onMacPhasedScroll", arguments: [
+            "token": token,
+            "delta_x": min(max(x, -4096), 4096),
+            "delta_y": min(max(y, -4096), 4096),
+            "phase": phase.rawValue,
+            "momentum_phase": momentum.rawValue,
+            "alt": flags.contains(.option),
+            "ctrl": flags.contains(.control),
+            "shift": flags.contains(.shift),
+            "command": flags.contains(.command),
+        ])
+
+        if momentum == .ended || momentum == .cancelled {
+            transaction = nil
+        } else if phase == .ended && momentum == .none {
+            transaction = .remoteAwaitingMomentum
+        } else if momentum == .began {
+            transaction = .remote
+        }
+        return nil
+    }
+
+    private func isRemotePoint(_ pointInWindow: CGPoint, view: NSView) -> Bool {
+        let point = view.convert(pointInWindow, from: nil)
+        let x = point.x - view.bounds.minX
+        let y = view.isFlipped ? point.y - view.bounds.minY : view.bounds.maxY - point.y
+        let localPoint = CGPoint(x: x, y: y)
+        return canvas.contains(localPoint) && !excluded.contains(where: { $0.contains(localPoint) })
+    }
+
+    private func stopPinch() {
+        resetPinch()
+        if let monitor = pinchMonitor { NSEvent.removeMonitor(monitor) }
+        pinchMonitor = nil
+    }
+
+    private func resetPinch() {
+        if remotePinchActive, let token = token {
+            channel?.invokeMethod("cancelMacPinch", arguments: ["token": token])
+        }
+        remotePinchActive = false
+    }
+
+    private func handlePinch(_ event: NSEvent) -> NSEvent? {
+        guard let view = view, let window = view.window, window.isKeyWindow,
+              NSApplication.shared.isActive, window.attachedSheet == nil,
+              event.window === window,
+              let token = token, let channel = channel else { return event }
+        if IsSecureEventInputEnabled() {
+            resetPinch()
+            return event
+        }
+        let phase = Phase(event.phase)
+        if phase == .none || phase == .mayBegin { return event }
+
+        let send: (Phase, Double) -> Void = { phase, delta in
+            channel.invokeMethod("onMacPinch", arguments: [
+                "token": token, "phase": phase.rawValue, "delta": delta,
+            ])
+        }
+        if phase == .began {
+            resetPinch()
+            remotePinchActive = isRemotePoint(event.locationInWindow, view: view)
+            if remotePinchActive { send(.began, 0) }
+        }
+        guard remotePinchActive else { return event }
+        if phase == .cancelled {
+            resetPinch()
+            return nil
+        }
+        let delta = Double(event.magnification)
+        if delta > -1.0 && delta <= 1.0 && delta != 0.0 {
+            send(.changed, delta)
+        }
+        if phase == .ended {
+            send(.ended, 0)
+            remotePinchActive = false
+        }
+        return nil
+    }
+
+    private func startDockSwipe() {
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        guard version.majorVersion == 27, version.minorVersion == 2 else { return }
+        let mask: CGEventMask = 1 << Self.dockEventType
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+            eventsOfInterest: mask, callback: { _, type, event, context in
+                guard let context = context else { return Unmanaged.passUnretained(event) }
+                let capture = Unmanaged<MacPhasedScrollCapture>.fromOpaque(context).takeUnretainedValue()
+                return capture.handleDockSwipe(type, event: event) ? nil : Unmanaged.passUnretained(event)
+            }, userInfo: Unmanaged.passUnretained(self).toOpaque()
+        ) else { return }
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
+            CFMachPortInvalidate(tap)
+            return
+        }
+        dockTap = tap
+        dockSource = source
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+    }
+
+    private func stopDockSwipe() {
+        dockSwipe = nil
+        if let tap = dockTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+        }
+        if let source = dockSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+        dockTap = nil
+        dockSource = nil
+    }
+
+    private func handleDockSwipe(_ type: CGEventType, event: CGEvent) -> Bool {
+        guard dockTap != nil, type.rawValue == Self.dockEventType,
+              let view = view, let window = view.window, window.isKeyWindow,
+              NSApplication.shared.isActive, window.attachedSheet == nil,
+              let token = token,
+              let subtype = Self.dockSubtype, let axisField = Self.dockAxis,
+              let phaseField = Self.dockPhase, let progressField = Self.dockProgress,
+              event.getIntegerValueField(subtype) == 23 else { return false }
+        if IsSecureEventInputEnabled() {
+            dockSwipe = nil
+            return false
+        }
+        let axis = event.getIntegerValueField(axisField)
+        guard axis == 1 || axis == 2 else { return false }
+        switch event.getIntegerValueField(phaseField) {
+        case 1:
+            dockSwipe = nil
+            guard isRemotePoint(window.convertPoint(fromScreen: NSEvent.mouseLocation), view: view) else {
+                return false
+            }
+            dockSwipe = (axis, 0)
+        case 2:
+            guard dockSwipe?.axis == axis else { return false }
+            let progress = event.getDoubleValueField(progressField)
+            if progress.isFinite { dockSwipe?.progress = progress }
+        case 4:
+            guard let stroke = dockSwipe, stroke.axis == axis else { return false }
+            dockSwipe = nil
+            if abs(stroke.progress) >= 0.12 {
+                let positive = stroke.progress > 0
+                let action = axis == 1 ? (positive ? "space_left" : "space_right")
+                    : (positive ? "mission_control" : "app_expose")
+                DispatchQueue.main.async { [weak self, weak window] in
+                    guard let self = self, self.token == token, let window = window,
+                          window.isKeyWindow, self.view?.window === window else { return }
+                    self.channel?.invokeMethod("onMacDesktopAction", arguments: ["token": token, "action": action])
+                }
+            }
+        case 8:
+            guard dockSwipe?.axis == axis else { return false }
+            dockSwipe = nil
+        default:
+            return false
+        }
+        return true
+    }
 }
 
 class MainFlutterWindow: NSWindow {
@@ -199,6 +538,17 @@ class MainFlutterWindow: NSWindow {
     }
 
     public func setMethodHandler(registrar: FlutterPluginRegistrar) {
+        let phasedScrollChannel = FlutterMethodChannel(
+            name: "org.rustdesk.rustdesk/macos-phased-scroll", binaryMessenger: registrar.messenger
+        )
+        phasedScrollChannel.setMethodCallHandler { call, result in
+            switch call.method {
+            case "enableMacPhasedScroll", "disableMacPhasedScroll":
+                result(MacPhasedScrollCapture.shared.configure(call, channel: phasedScrollChannel, view: registrar.view))
+            default:
+                result(FlutterMethodNotImplemented)
+            }
+        }
         let channel = FlutterMethodChannel(name: "org.rustdesk.rustdesk/host", binaryMessenger: registrar.messenger)
         channel.setMethodCallHandler({
             (call, result) -> Void in

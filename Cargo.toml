@@ -162,7 +162,7 @@ objc = "0.2"
 cocoa = "0.24"
 dispatch = "0.2"
 core-foundation = "0.9"
-core-graphics = "0.22"
+core-graphics = { version = "0.22", features = ["highsierra"] }
 include_dir = "0.7"
 fruitbasket = "0.10"
 objc_id = "0.1"

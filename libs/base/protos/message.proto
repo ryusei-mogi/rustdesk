@@ -86,6 +86,7 @@ message LoginRequest {
   string avatar = 17;
   bytes trusted_device_v2_token = 18;
   bool trusted_device_v2_supported = 19;
+  bool macos_phased_scroll_v1 = 20;
 }
 
 message Terminal {
@@ -104,6 +105,9 @@ message Features {
   bool privacy_mode = 1;
   bool terminal = 2;
   bool port_forward_mux = 3;
+  bool macos_phased_scroll_v1 = 4;
+  bool macos_desktop_actions_v1 = 5;
+  bool macos_pinch_v1 = 6;
 }
 
 message CodecAbility {
@@ -187,9 +191,55 @@ message TouchEvent {
   }
 }
 
+enum MacScrollPhase {
+  MacScrollNone = 0;
+  MacScrollBegan = 1;
+  MacScrollChanged = 2;
+  MacScrollEnded = 3;
+  MacScrollCancelled = 4;
+  MacScrollMayBegin = 5;
+}
+
+message MacScrollEvent {
+  // Signed NSScrollWheel scrollingDelta values, in pixels.
+  double delta_x = 1;
+  double delta_y = 2;
+  MacScrollPhase phase = 3;
+  MacScrollPhase momentum_phase = 4;
+}
+
+enum MacDesktopAction {
+  MacDesktopNone = 0;
+  MacDesktopPreviousSpace = 1;
+  MacDesktopNextSpace = 2;
+  MacDesktopMissionControl = 3;
+  MacDesktopAppExpose = 4;
+}
+
+message MacDesktopActionEvent {
+  MacDesktopAction action = 1;
+}
+
+enum MacPinchPhase {
+  MacPinchNone = 0;
+  MacPinchBegan = 1;
+  MacPinchChanged = 2;
+  MacPinchEnded = 3;
+  MacPinchCancelled = 4;
+}
+
+message MacPinchEvent {
+  // Relative magnification from AppKit, e.g. 0.1 means a 10% increase.
+  double delta = 1;
+  MacPinchPhase phase = 2;
+}
+
 message PointerDeviceEvent {
   oneof union {
     TouchEvent touch_event = 1;
+    MacScrollEvent mac_scroll_event = 3;
+    MacDesktopActionEvent mac_desktop_action = 4;
+    MacPinchEvent mac_pinch_event = 5;
   }
   repeated ControlKey modifiers = 2;
 }

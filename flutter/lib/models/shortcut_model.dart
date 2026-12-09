@@ -247,6 +247,10 @@ class ShortcutModel {
           kShortcutActionToggleShowMyCursor,
           kShortcutActionToggleZoomCursor,
         ],
+        if (isMacOS && !isWeb) ...[
+          kShortcutActionToggleViewOnly,
+          kShortcutActionToggleShowMyCursor,
+        ],
       }),
     );
   }

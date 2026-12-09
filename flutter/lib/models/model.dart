@@ -124,7 +124,7 @@ class FfiModel with ChangeNotifier {
   DateTime? _offlineReconnectStartTime;
   bool _androidDocumentPickerActive = false;
   bool _androidDocumentPickerInterruptedConnection = false;
-  bool _viewOnly = false;
+  final RxBool _viewOnly = false.obs;
   bool _showMyCursor = false;
   WeakReference<FFI> parent;
   late final SessionID sessionId;
@@ -166,7 +166,7 @@ class FfiModel with ChangeNotifier {
   bool get isPeerLinux => _pi.platform == kPeerPlatformLinux;
   bool get isPeerWindows => _pi.platform == kPeerPlatformWindows;
 
-  bool get viewOnly => _viewOnly;
+  bool get viewOnly => _viewOnly.value;
   bool get showMyCursor => _showMyCursor;
 
   set inputBlocked(v) {
@@ -235,6 +235,7 @@ class FfiModel with ChangeNotifier {
     final hasKeyboardPerm = _permissions['keyboard'] != false;
     if (hadKeyboardPerm && !hasKeyboardPerm) {
       final inputModel = parent.target?.inputModel;
+      inputModel?.onMacFullRemoteRelease?.call();
       if (inputModel != null && inputModel.relativeMouseMode.value) {
         inputModel.setRelativeMouseMode(false);
         showToast(translate('rel-mouse-permission-lost-tip'));
@@ -470,6 +471,8 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'exit_relative_mouse_mode') {
         // Handle exit shortcut from rdev grab loop (Ctrl+Alt on Win/Linux, Cmd+G on macOS)
         parent.target?.inputModel.exitRelativeMouseModeWithKeyRelease();
+      } else if (name == 'exit_macos_full_remote_mode') {
+        parent.target?.inputModel.onMacFullRemoteRelease?.call();
       } else if (name == kShortcutEventName) {
         final action = evt['action'];
         if (action is String) {
@@ -910,8 +913,10 @@ class FfiModel with ChangeNotifier {
     if (title == 'Connection Error' ||
         type == 'error' ||
         type == 'restarting' ||
+        type == 'restarting-show' ||
         (type is String && type.contains('error'))) {
       parent.target?.inputModel.setRelativeMouseMode(false);
+      parent.target?.inputModel.onMacFullRemoteRelease?.call();
     }
 
     if (type == 're-input-password') {
@@ -1832,6 +1837,9 @@ class FfiModel with ChangeNotifier {
 
   void setViewOnly(String id, bool value) {
     if (versionCmp(_pi.version, '1.2.0') < 0) return;
+    if (value && !viewOnly) {
+      parent.target?.inputModel.onMacFullRemoteRelease?.call();
+    }
     // tmp fix for https://github.com/rustdesk/rustdesk/pull/3706#issuecomment-1481242389
     // because below rx not used in mobile version, so not initialized, below code will cause crash
     // current our flutter code quality is fucking shit now. !!!!!!!!!!!!!!!!
@@ -1845,8 +1853,8 @@ class FfiModel with ChangeNotifier {
     } catch (e) {
       //
     }
-    if (_viewOnly != value) {
-      _viewOnly = value;
+    if (viewOnly != value) {
+      _viewOnly.value = value;
       notifyListeners();
     }
   }
@@ -4281,6 +4289,7 @@ class FFI {
       () async {
         if (message is EventToUI_Event) {
           if (message.field0 == "close") {
+            inputModel.onMacFullRemoteRelease?.call();
             closed = true;
             debugPrint('Exit session event loop');
             return;

@@ -283,14 +283,17 @@ fn reload_from_raw(raw: &str, platform: &str, is_wayland: bool) {
 
 fn action_available_on_platform(action: &str, platform: &str, is_wayland: bool) -> bool {
     let mobile = matches!(platform, "android" | "ios");
+    let macos_desktop = cfg!(feature = "flutter") && platform == "macos";
     match action {
         action_id::TOGGLE_RELATIVE_MOUSE_MODE => !mobile && !is_wayland,
+        action_id::TOGGLE_VIEW_ONLY => !macos_desktop,
+        action_id::TOGGLE_SHOW_MY_CURSOR => !mobile && !macos_desktop,
         action_id::TOGGLE_FULLSCREEN | action_id::SCREENSHOT | action_id::SWITCH_TAB_NEXT
         | action_id::SWITCH_TAB_PREV | action_id::CLOSE_TAB | action_id::SWITCH_SIDES
         | action_id::TOGGLE_TOOLBAR | action_id::PIN_TOOLBAR | action_id::SWITCH_DISPLAY_ALL
         | action_id::TOGGLE_ENABLE_FILE_COPY_PASTE | action_id::KEYBOARD_MODE_MAP
         | action_id::KEYBOARD_MODE_TRANSLATE | action_id::KEYBOARD_MODE_LEGACY
-        | action_id::TOGGLE_SHOW_MY_CURSOR | action_id::TOGGLE_ZOOM_CURSOR => !mobile,
+        | action_id::TOGGLE_ZOOM_CURSOR => !mobile,
         action_id::RESET_CANVAS => mobile,
         action_id::TOGGLE_RECORDING | action_id::TOGGLE_VOICE_CALL => platform != "ios",
         _ => true,
@@ -425,13 +428,21 @@ pub fn clear_session_state(session_id: &hbb_common::SessionID) {
 #[cfg(feature = "flutter")]
 pub(super) fn release_modifier_on_leave(key: rdev::Key) -> bool {
     let sid = crate::flutter::get_cur_session_id();
+    release_modifier_on_leave_for_session(&sid, key)
+}
+
+#[cfg(feature = "flutter")]
+pub(super) fn release_modifier_on_leave_for_session(
+    sid: &hbb_common::SessionID,
+    key: rdev::Key,
+) -> bool {
     let mut released = RELEASED_MODIFIERS.lock().unwrap();
-    let Some(held) = released.get_mut(&sid) else { return false };
+    let Some(held) = released.get_mut(sid) else { return false };
     if held.remove(&key).is_none() {
         return false;
     }
     if held.is_empty() {
-        released.remove(&sid);
+        released.remove(sid);
     }
     drop(released);
     super::MODIFIERS_STATE.lock().unwrap().insert(key, false);
@@ -973,7 +984,8 @@ mod tests {
         let actions = [action_id::SWITCH_DISPLAY_ALL, action_id::KEYBOARD_MODE_MAP,
             action_id::TOGGLE_SHOW_MY_CURSOR, action_id::TOGGLE_ZOOM_CURSOR,
             action_id::TOGGLE_RECORDING, action_id::TOGGLE_VOICE_CALL,
-            action_id::RESET_CANVAS, action_id::TOGGLE_MUTE, action_id::SEND_CTRL_ALT_DEL];
+            action_id::RESET_CANVAS, action_id::TOGGLE_MUTE, action_id::SEND_CTRL_ALT_DEL,
+            action_id::TOGGLE_VIEW_ONLY];
         let saved = Bindings { enabled: true, pass_through: false,
             bindings: actions.iter().map(|action| Binding {
                 action: (*action).into(), mods: vec![Modifier::Primary], key: "m".into(),
@@ -981,9 +993,15 @@ mod tests {
         let raw = serde_json::to_string(&saved).unwrap();
         for (platform, expected) in [
             ("android", vec![action_id::TOGGLE_RECORDING, action_id::TOGGLE_VOICE_CALL,
-                action_id::RESET_CANVAS, action_id::TOGGLE_MUTE, action_id::SEND_CTRL_ALT_DEL]),
-            ("ios", vec![action_id::RESET_CANVAS, action_id::TOGGLE_MUTE, action_id::SEND_CTRL_ALT_DEL]),
-            ("macos", actions.iter().copied().filter(|a| *a != action_id::RESET_CANVAS).collect()),
+                action_id::RESET_CANVAS, action_id::TOGGLE_MUTE, action_id::SEND_CTRL_ALT_DEL,
+                action_id::TOGGLE_VIEW_ONLY]),
+            ("ios", vec![action_id::RESET_CANVAS, action_id::TOGGLE_MUTE,
+                action_id::SEND_CTRL_ALT_DEL, action_id::TOGGLE_VIEW_ONLY]),
+            ("macos", actions.iter().copied().filter(|&a| {
+                a != action_id::RESET_CANVAS
+                    && !(cfg!(feature = "flutter") && matches!(
+                        a, action_id::TOGGLE_VIEW_ONLY | action_id::TOGGLE_SHOW_MY_CURSOR))
+            }).collect()),
         ] {
             reload_from_raw(&raw, platform, false);
             let active = current();

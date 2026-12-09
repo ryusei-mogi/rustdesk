@@ -490,7 +490,12 @@ class InputModel {
   // It should not block physical keyboard events.
   bool keyboardInputAllowed = true;
 
-  bool get keyboardPerm => parent.target!.ffiModel.keyboard;
+  bool _macFullRemotePaused = false;
+  bool macFullRemoteManaged = false;
+  VoidCallback? onMacFullRemoteRelease;
+
+  bool get keyboardPerm =>
+      !_macFullRemotePaused && parent.target!.ffiModel.keyboard;
   String get id => parent.target?.id ?? '';
   String? get peerPlatform => parent.target?.ffiModel.pi.platform;
   String get peerVersion => parent.target?.ffiModel.pi.version ?? '';
@@ -748,6 +753,7 @@ class InputModel {
   }
 
   KeyEventResult handleRawKeyEvent(RawKeyEvent e) {
+    if (_macFullRemotePaused) return KeyEventResult.ignored;
     if (_localFlutterShortcuts.tryDispatchRaw(e)) return KeyEventResult.handled;
     if (isViewOnly) {
       if (isWeb && !isInputSourceFlutter) return KeyEventResult.ignored;
@@ -844,6 +850,7 @@ class InputModel {
   }
 
   KeyEventResult handleKeyEvent(KeyEvent e) {
+    if (_macFullRemotePaused) return KeyEventResult.ignored;
     if (_localFlutterShortcuts.tryDispatch(e)) return KeyEventResult.handled;
     if (isViewOnly) {
       if (isWeb && !isInputSourceFlutter) return KeyEventResult.ignored;
@@ -1454,6 +1461,7 @@ class InputModel {
   }
 
   void enterOrLeave(bool enter) {
+    if (enter && _macFullRemotePaused) return;
     toReleaseKeys.release(handleKeyEvent);
     toReleaseRawKeys.release(handleRawKeyEvent);
     _pointerMovedAfterEnter = false;
@@ -1479,6 +1487,24 @@ class InputModel {
     if (!isWeb && enter) {
       bind.setCurSessionId(sessionId: sessionId);
     }
+  }
+
+  void setMacFullRemotePaused(bool paused) {
+    if (_macFullRemotePaused == paused) return;
+    if (paused) {
+      for (final button in MouseButtons.values) {
+        if (_pressedMouseButtons & (1 << button.index) != 0) {
+          unawaited(_sendMouseUnchecked('up', button));
+        }
+      }
+      _pressedMouseButtons = 0;
+      _lastButtons = 0;
+      _stopFling = true;
+      _fling = false;
+      disposeSideButtonTracking();
+      enterOrLeave(false);
+    }
+    _macFullRemotePaused = paused;
   }
 
   /// Send mouse movement event with distance in [x] and [y].
@@ -1533,10 +1559,12 @@ class InputModel {
   }
 
   void toggleRelativeMouseMode() {
+    if (macFullRemoteManaged && !relativeMouseMode.value) return;
     _relativeMouse.toggleRelativeMouseMode();
   }
 
   bool setRelativeMouseMode(bool enabled) {
+    if (enabled && macFullRemoteManaged) return false;
     return _relativeMouse.setRelativeMouseMode(enabled);
   }
 
@@ -1602,6 +1630,7 @@ class InputModel {
   }
 
   void onPointHoverImage(PointerHoverEvent e) {
+    if (_macFullRemotePaused) return;
     _stopFling = true;
     if (isViewOnly && !showMyCursor) return;
     if (e.kind != ui.PointerDeviceKind.mouse) return;
@@ -1633,6 +1662,7 @@ class InputModel {
   }
 
   void onPointerPanZoomStart(PointerPanZoomStartEvent e) {
+    if (_macFullRemotePaused) return;
     _lastScale = 1.0;
     _stopFling = true;
     if (isViewOnly) return;
@@ -1644,6 +1674,7 @@ class InputModel {
 
   // https://docs.flutter.dev/release/breaking-changes/trackpad-gestures
   void onPointerPanZoomUpdate(PointerPanZoomUpdateEvent e) {
+    if (_macFullRemotePaused) return;
     if (isViewOnly) return;
     if (isViewCamera) return;
     if (peerPlatform != kPeerPlatformAndroid) {
@@ -1768,6 +1799,7 @@ class InputModel {
   }
 
   void onPointerPanZoomEnd(PointerPanZoomEndEvent e) {
+    if (_macFullRemotePaused) return;
     if (isViewCamera) return;
     if (peerPlatform == kPeerPlatformAndroid) {
       handlePointerEvent('touch', kMouseEventTypePanEnd, e.position);
@@ -1829,6 +1861,7 @@ class InputModel {
   }
 
   void onPointDownImage(PointerDownEvent e) {
+    if (_macFullRemotePaused) return;
     debugPrint("onPointDownImage ${e.kind}");
     _stopFling = true;
     if (isDesktop) _queryOtherWindowCoords = true;
@@ -1874,6 +1907,7 @@ class InputModel {
   }
 
   void onPointUpImage(PointerUpEvent e) {
+    if (_macFullRemotePaused) return;
     if (isDesktop) _queryOtherWindowCoords = false;
     if (isViewOnly && !showMyCursor) return;
     if (isViewCamera) return;
@@ -1897,6 +1931,7 @@ class InputModel {
   }
 
   void onPointMoveImage(PointerMoveEvent e) {
+    if (_macFullRemotePaused) return;
     if (isViewOnly && !showMyCursor) return;
     if (isViewCamera) return;
     if (e.kind != ui.PointerDeviceKind.mouse) return;
@@ -1973,6 +2008,7 @@ class InputModel {
   /// scroll deltas that are independent of cursor position. Games and 3D applications
   /// handle scroll events the same way regardless of mouse mode.
   void onPointerSignalImage(PointerSignalEvent e) {
+    if (_macFullRemotePaused) return;
     if (isViewOnly) return;
     if (isViewCamera) return;
     if (e is PointerScrollEvent) {
@@ -2138,6 +2174,7 @@ class InputModel {
     bool moveCanvas = true,
     bool edgeScroll = false,
   }) {
+    if (_macFullRemotePaused) return null;
     if (isViewCamera) return null;
     final buttons = evt['buttons'];
     final isMatchingMouseUp = (isDesktop || isWebDesktop) &&

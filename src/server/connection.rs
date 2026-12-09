@@ -273,6 +273,8 @@ enum MessageInput {
     Key((KeyEvent, bool)),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Pointer((PointerDeviceEvent, i32)),
+    #[cfg(target_os = "macos")]
+    Mac(MacInput),
     BlockOn,
     BlockOff,
 }
@@ -426,6 +428,8 @@ pub struct Connection<'a> {
     // audio by the remote peer/client
     tx_input: std_mpsc::Sender<MessageInput>,
     // handle input messages
+    #[cfg(target_os = "macos")]
+    mac_input: Arc<MacInputSession>,
     video_ack_required: bool,
     server_audit_conn: String,
     server_audit_file: String,
@@ -660,6 +664,8 @@ impl Connection<'_> {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             show_my_cursor: false,
             tx_input,
+            #[cfg(target_os = "macos")]
+            mac_input: Arc::default(),
             video_ack_required: false,
             server_audit_conn: "".to_owned(),
             server_audit_file: "".to_owned(),
@@ -854,6 +860,10 @@ impl Connection<'_> {
                             }
                             if &name == "keyboard" {
                                 conn.keyboard = enabled;
+                                #[cfg(target_os = "macos")]
+                                if !enabled {
+                                    conn.mac_input.cancel(conn.inner.id());
+                                }
                                 conn.send_permission(Permission::Keyboard, enabled).await;
                                 // Until authorized, only record the value; try_sub_monitor_services subscribes from it.
                                 if let Some(s) = conn.server.upgrade().filter(|_| conn.authorized) {
@@ -1366,6 +1376,8 @@ impl Connection<'_> {
                     MessageInput::Pointer((msg, id)) => {
                         handle_pointer(&msg, id);
                     }
+                    #[cfg(target_os = "macos")]
+                    MessageInput::Mac(input) => input.post(),
                     MessageInput::BlockOn => {
                         let (ok, msg) = crate::platform::block_input(true);
                         if ok {
@@ -2185,6 +2197,12 @@ impl Connection<'_> {
             privacy_mode: privacy_mode::is_privacy_mode_supported(),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             terminal,
+            #[cfg(target_os = "macos")]
+            macos_phased_scroll_v1: self.supports_macos_input(),
+            #[cfg(target_os = "macos")]
+            macos_desktop_actions_v1: self.supports_macos_input(),
+            #[cfg(target_os = "macos")]
+            macos_pinch_v1: self.supports_macos_input() && macos_pinch_supported(),
             ..Default::default()
         })
         .into();
@@ -2456,6 +2474,14 @@ impl Connection<'_> {
         self.keyboard && !self.disable_keyboard
     }
 
+    #[cfg(target_os = "macos")]
+    fn supports_macos_input(&self) -> bool {
+        self.authorized
+            && self.is_remote()
+            && self.lr.macos_phased_scroll_v1
+            && self.lr.my_platform == crate::common::PLATFORM_MACOS
+    }
+
     fn clipboard_enabled(&self) -> bool {
         self.clipboard && !self.disable_clipboard
     }
@@ -2602,6 +2628,36 @@ impl Connection<'_> {
         self.tx_input
             .send(MessageInput::Pointer((msg, conn_id)))
             .ok();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn input_macos_pointer(&mut self, msg: &PointerDeviceEvent) {
+        if !self.supports_macos_input() || !self.peer_keyboard_enabled() {
+            return;
+        }
+        let conn = self.inner.id();
+        let input = match msg.union.as_ref() {
+            Some(pointer_device_event::Union::MacScrollEvent(scroll)) => {
+                self.mac_input.scroll(conn, scroll, &msg.modifiers)
+            }
+            Some(pointer_device_event::Union::MacDesktopAction(action))
+                if msg.modifiers.is_empty() =>
+            {
+                self.mac_input.desktop_action(conn, action.action)
+            }
+            Some(pointer_device_event::Union::MacPinchEvent(pinch))
+                if msg.modifiers.is_empty() && macos_pinch_supported() =>
+            {
+                self.mac_input.pinch(conn, pinch)
+            }
+            _ => None,
+        };
+        if let Some(input) = input {
+            if self.tx_input.send(MessageInput::Mac(input)).is_ok() {
+                MOUSE_MOVE_TIME.store(get_time(), Ordering::SeqCst);
+                self.update_auto_disconnect_timer();
+            }
+        }
     }
 
     #[inline]
@@ -3371,6 +3427,14 @@ impl Connection<'_> {
                 }
                 Some(message::Union::PointerDeviceEvent(pde)) => {
                     if self.is_authed_view_camera_conn() {
+                        return true;
+                    }
+                    if pde.has_mac_scroll_event()
+                        || pde.has_mac_desktop_action()
+                        || pde.has_mac_pinch_event()
+                    {
+                        #[cfg(target_os = "macos")]
+                        self.input_macos_pointer(&pde);
                         return true;
                     }
                     #[cfg(target_os = "android")]
@@ -5205,6 +5269,10 @@ impl Connection<'_> {
         if let Ok(q) = o.disable_keyboard.enum_value() {
             if q != BoolOption::NotSet {
                 self.disable_keyboard = q == BoolOption::Yes;
+                #[cfg(target_os = "macos")]
+                if self.disable_keyboard {
+                    self.mac_input.cancel(self.inner.id());
+                }
                 if let Some(s) = self.server.upgrade() {
                     s.write().unwrap().subscribe(
                         super::clipboard_service::NAME,
@@ -5531,6 +5599,8 @@ impl Connection<'_> {
             return;
         }
         self.closed = true;
+        #[cfg(target_os = "macos")]
+        self.mac_input.cancel(self.inner.id());
         #[cfg(windows)]
         self.privacy_preparation.take();
         // If voice A,B -> C, and A,B has voice call
@@ -7002,6 +7072,8 @@ impl Default for PortableState {
 
 impl Drop for Connection<'_> {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        self.mac_input.cancel(self.inner.id());
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         self.release_pressed_modifiers();
 

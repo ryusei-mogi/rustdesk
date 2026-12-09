@@ -29,6 +29,13 @@ use std::{
 #[cfg(windows)]
 use winapi::um::winuser::WHEEL_DELTA;
 
+#[cfg(target_os = "macos")]
+mod macos_input;
+#[cfg(target_os = "macos")]
+mod macos_pinch;
+#[cfg(target_os = "macos")]
+pub(super) use macos_input::{macos_pinch_supported, MacInput, MacInputSession};
+
 const INVALID_CURSOR_POS: i32 = i32::MIN;
 const INVALID_DISPLAY_IDX: i32 = -1;
 

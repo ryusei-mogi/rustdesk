@@ -2887,6 +2887,98 @@ pub struct LoginConfigHandler {
     pub record_permission: bool,
 }
 
+#[cfg(all(test, feature = "flutter", target_os = "macos"))]
+mod macos_full_remote_tests {
+    use super::{ConnType, Features, LoginConfigHandler, MessageField, PeerConfig, PeerInfo};
+    use hbb_common::protobuf::Message;
+
+    #[test]
+    fn keyboard_capture_requires_a_writable_desktop_session() {
+        use crate::keyboard::client::macos_session_allows_keyboard;
+
+        let session = crate::flutter::FlutterSession::default();
+        assert!(!macos_session_allows_keyboard(&session));
+
+        *session.server_keyboard_enabled.write().unwrap() = true;
+        assert!(macos_session_allows_keyboard(&session));
+
+        session.lc.write().unwrap().config.view_only.v = true;
+        assert!(!macos_session_allows_keyboard(&session));
+    }
+
+    #[test]
+    fn desktop_session_ignores_saved_view_mode_and_rejects_legacy_toggles() {
+        let mut handler = LoginConfigHandler::default();
+        let mut saved = PeerConfig::default();
+        saved.view_only.v = true;
+        saved.show_my_cursor.v = true;
+        saved.disable_clipboard.v = true;
+
+        let config = handler.normalize_desktop_config(saved.clone());
+        assert!(!config.view_only.v);
+        assert!(!config.show_my_cursor.v);
+        assert!(config.disable_clipboard.v);
+        assert!(handler.toggle_option("view-only".to_owned()).is_none());
+        assert!(handler.toggle_option("show-my-cursor".to_owned()).is_none());
+
+        handler.conn_type = ConnType::FILE_TRANSFER;
+        let config = handler.normalize_desktop_config(saved);
+        assert!(config.view_only.v);
+        assert!(config.show_my_cursor.v);
+    }
+
+    #[test]
+    fn only_enables_gestures_advertised_by_the_peer() {
+        let cases = [
+            (None, [false, false, false]),
+            (
+                Some(Features {
+                    privacy_mode: true,
+                    ..Default::default()
+                }),
+                [false, false, false],
+            ),
+            (
+                Some(Features {
+                    macos_phased_scroll_v1: true,
+                    macos_desktop_actions_v1: true,
+                    ..Default::default()
+                }),
+                [true, true, false],
+            ),
+            (
+                Some(Features {
+                    macos_phased_scroll_v1: true,
+                    macos_desktop_actions_v1: true,
+                    macos_pinch_v1: true,
+                    ..Default::default()
+                }),
+                [true, true, true],
+            ),
+        ];
+
+        for (features, expected) in cases {
+            let peer = PeerInfo {
+                features: features.map(MessageField::some).unwrap_or_default(),
+                ..Default::default()
+            };
+            let received = PeerInfo::parse_from_bytes(&peer.write_to_bytes().unwrap()).unwrap();
+            let handler = LoginConfigHandler {
+                features: received.features.into_option(),
+                ..Default::default()
+            };
+            assert_eq!(
+                [
+                    handler.supports_macos_phased_scroll(),
+                    handler.supports_macos_desktop_actions(),
+                    handler.supports_macos_pinch(),
+                ],
+                expected
+            );
+        }
+    }
+}
+
 impl Deref for LoginConfigHandler {
     type Target = PeerConfig;
 
@@ -3054,7 +3146,19 @@ impl LoginConfigHandler {
     /// Load [`PeerConfig`].
     pub fn load_config(&self) -> PeerConfig {
         debug_assert!(self.id.len() > 0);
-        PeerConfig::load(&self.id)
+        let config = PeerConfig::load(&self.id);
+        #[cfg(all(feature = "flutter", target_os = "macos"))]
+        let config = self.normalize_desktop_config(config);
+        config
+    }
+
+    #[cfg(all(feature = "flutter", target_os = "macos"))]
+    fn normalize_desktop_config(&self, mut config: PeerConfig) -> PeerConfig {
+        if self.conn_type == ConnType::DEFAULT_CONN {
+            config.view_only.v = false;
+            config.show_my_cursor.v = false;
+        }
+        config
     }
 
     /// Save a [`PeerConfig`] into the handler.
@@ -3063,6 +3167,8 @@ impl LoginConfigHandler {
     ///
     /// * `config` - [`PeerConfig`] to save.
     pub fn save_config(&mut self, config: PeerConfig) {
+        #[cfg(all(feature = "flutter", target_os = "macos"))]
+        let config = self.normalize_desktop_config(config);
         config.store(&self.id);
         self.config = config;
     }
@@ -3207,6 +3313,12 @@ impl LoginConfigHandler {
     // `toggle_option()` is only called in a session.
     // Custom client advanced settings will not effect this function.
     pub fn toggle_option(&mut self, name: String) -> Option<Message> {
+        #[cfg(all(feature = "flutter", target_os = "macos"))]
+        if self.conn_type == ConnType::DEFAULT_CONN
+            && matches!(name.as_str(), "view-only" | "show-my-cursor")
+        {
+            return None;
+        }
         let mut option = OptionMessage::default();
         let mut config = self.load_config();
         if name == "show-remote-cursor" {
@@ -3519,6 +3631,27 @@ impl LoginConfigHandler {
         } else {
             false
         }
+    }
+
+    #[cfg(all(feature = "flutter", target_os = "macos"))]
+    pub(crate) fn supports_macos_phased_scroll(&self) -> bool {
+        self.features
+            .as_ref()
+            .is_some_and(|features| features.macos_phased_scroll_v1)
+    }
+
+    #[cfg(all(feature = "flutter", target_os = "macos"))]
+    pub(crate) fn supports_macos_desktop_actions(&self) -> bool {
+        self.features
+            .as_ref()
+            .is_some_and(|features| features.macos_desktop_actions_v1)
+    }
+
+    #[cfg(all(feature = "flutter", target_os = "macos"))]
+    pub(crate) fn supports_macos_pinch(&self) -> bool {
+        self.features
+            .as_ref()
+            .is_some_and(|features| features.macos_pinch_v1)
     }
 
     /// Create a [`Message`] for refreshing video.
@@ -3871,6 +4004,8 @@ impl LoginConfigHandler {
             os_login,
             hwid,
             avatar,
+            macos_phased_scroll_v1: cfg!(all(feature = "flutter", target_os = "macos"))
+                && self.conn_type == ConnType::DEFAULT_CONN,
             ..Default::default()
         };
         if self.skips_saved_password() {

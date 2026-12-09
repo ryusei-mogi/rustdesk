@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
@@ -16,6 +17,7 @@ import '../../common/widgets/dialog.dart';
 import '../../common/widgets/toolbar.dart';
 import '../../models/model.dart';
 import '../../models/input_model.dart';
+import '../../models/macos_phased_scroll.dart';
 import '../../models/platform_model.dart';
 import '../../models/shortcut_model.dart';
 import '../../common/shared_state.dart';
@@ -32,6 +34,8 @@ final SimpleWrapper<bool> _firstEnterImage = SimpleWrapper(false);
 
 // Used to skip session close if "move to new window" is clicked.
 final Map<String, bool> closeSessionOnDispose = {};
+
+enum _MacFullRemoteMode { normal, starting, active, paused }
 
 class RemotePage extends StatefulWidget {
   RemotePage({
@@ -108,6 +112,16 @@ class _RemotePageState extends State<RemotePage>
   bool _macOSInputSuppressed = false;
   final _macOSFullScreenFocusRecovery = MacOSFullScreenFocusRecovery();
   bool _macOSExplicitFocusRequestPending = false;
+  final _macFullRemoteMode = _MacFullRemoteMode.normal.obs;
+  bool _macFullRemoteFullscreen = false;
+  bool _macFullRemoteEnteringFullscreen = false;
+  bool _macFullRemoteActivating = false;
+  int _macFullRemoteRequest = 0;
+  Future<void> _macFullRemoteNativeWrite = Future<void>.value();
+  Rect? _macFullRemoteToolbarBounds;
+  MacPhasedScroll? _macPhasedScroll;
+  final _macPhasedScrollCanvasKey = GlobalKey();
+  bool _macPhasedScrollUpdatePending = false;
   StreamSubscription<DesktopTabState>? _tabStateSubscription;
   final _cursorOverImage = false.obs;
   late RxBool _showRemoteCursor;
@@ -157,6 +171,10 @@ class _RemotePageState extends State<RemotePage>
       WidgetsBinding.instance.addObserver(this);
       _tabStateSubscription =
           widget.tabController?.state.listen(_onMacOSTabStateChanged);
+      _ffi.inputModel.onMacFullRemoteRelease = _pauseMacFullRemote;
+      _ffi.ffiModel.addListener(_syncMacOSKeyboardGrab);
+      _macPhasedScroll = MacPhasedScroll(sessionId);
+      HardwareKeyboard.instance.addHandler(_handleMacFullRemoteEscape);
     }
     Get.put<FFI>(_ffi, tag: widget.id);
     _ffi.imageModel.addCallbackOnFirstImage((String peerId) {
@@ -298,8 +316,264 @@ class _RemotePageState extends State<RemotePage>
     return stateGlobal.isFocused.value && !_isWindowBlur && _isSelectedTab;
   }
 
+  bool get _macFullRemoteCanStart =>
+      _isSelectedTab &&
+      _ffi.ffiModel.pi.platform == kPeerPlatformMacOS &&
+      !_ffi.ffiModel.waitForFirstImage.value &&
+      _keyboardEnabled.value &&
+      !_ffi.ffiModel.viewOnly &&
+      !_ffi.closed &&
+      !_ffi.inputModel.relativeMouseMode.value;
+
+  bool get _macFullRemoteBlocksInput =>
+      _macFullRemoteMode.value == _MacFullRemoteMode.starting ||
+      _macFullRemoteMode.value == _MacFullRemoteMode.paused;
+
+  bool _handleMacFullRemoteEscape(KeyEvent event) {
+    final mode = _macFullRemoteMode.value;
+    final keyboard = HardwareKeyboard.instance;
+    if ((mode != _MacFullRemoteMode.active &&
+            mode != _MacFullRemoteMode.starting) ||
+        !_isMacOSKeyboardContextActive ||
+        event is! KeyDownEvent ||
+        event.physicalKey != PhysicalKeyboardKey.escape ||
+        !keyboard.isControlPressed ||
+        !keyboard.isAltPressed ||
+        !keyboard.isShiftPressed ||
+        keyboard.isMetaPressed) {
+      return false;
+    }
+    _pauseMacFullRemote();
+    return true;
+  }
+
+  void _updateMacPhasedScroll() {
+    final scroll = _macPhasedScroll;
+    if (scroll == null) return;
+    if (_macFullRemoteMode.value != _MacFullRemoteMode.active ||
+        !_isMacOSKeyboardContextActive ||
+        !_macFullRemoteCanStart ||
+        !_cursorOverImage.value ||
+        _blockableOverlayState.middleBlocked.isTrue) {
+      scroll.update(enabled: false, canvas: null);
+      return;
+    }
+    if (_macPhasedScrollUpdatePending) return;
+    _macPhasedScrollUpdatePending = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _macPhasedScrollUpdatePending = false;
+      if (!mounted ||
+          _macFullRemoteMode.value != _MacFullRemoteMode.active ||
+          !_isMacOSKeyboardContextActive ||
+          !_macFullRemoteCanStart ||
+          !_cursorOverImage.value ||
+          _blockableOverlayState.middleBlocked.isTrue) {
+        return;
+      }
+      final canvas = _macPhasedScrollCanvasKey.currentContext?.findRenderObject();
+      final toolbar = _macFullRemoteToolbarBounds;
+      scroll.update(
+        enabled: true,
+        canvas: canvas is RenderBox && canvas.hasSize && toolbar != null
+            ? canvas.localToGlobal(Offset.zero) & canvas.size
+            : null,
+        excluded: [if (toolbar != null) toolbar],
+      );
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  Future<void> _setMacFullRemoteNativeMode(String mode) {
+    final update = _macFullRemoteNativeWrite.then((_) =>
+        bind.sessionSetFlutterOption(
+            sessionId: sessionId, k: 'macos-full-remote-mode', v: mode));
+    _macFullRemoteNativeWrite = update.catchError((Object error) {
+      debugPrint('Set macOS full remote mode: $error');
+    });
+    return update;
+  }
+
+  Future<void> _startMacFullRemote() async {
+    if (!_macFullRemoteCanStart) return;
+    final request = ++_macFullRemoteRequest;
+    _macFullRemoteMode.value = _MacFullRemoteMode.starting;
+    _macOSFullScreenFocusRecovery.cancel();
+    _ffi.inputModel.macFullRemoteManaged = true;
+    _ffi.inputModel.setMacFullRemotePaused(true);
+    _macOSInputActive = false;
+    _rawKeyFocusNode.unfocus();
+    try {
+      await _setMacFullRemoteNativeMode('paused');
+      if (!mounted || request != _macFullRemoteRequest) return;
+      final controller = WindowController.fromWindowId(stateGlobal.windowId);
+      final isFullscreen = await controller.isFullScreen();
+      if (!mounted || request != _macFullRemoteRequest) return;
+      _macFullRemoteFullscreen = isFullscreen;
+      if (isFullscreen) {
+        stateGlobal.setFullscreen(true, procWnd: false);
+        await _finishMacFullRemoteStart();
+      } else {
+        _macFullRemoteEnteringFullscreen = true;
+        await controller.setFullscreen(true);
+      }
+    } catch (error) {
+      debugPrint('Start macOS full remote mode: $error');
+      if (mounted && request == _macFullRemoteRequest) {
+        _macFullRemoteEnteringFullscreen = false;
+        _pauseMacFullRemote();
+      }
+    }
+  }
+
+  Future<void> _finishMacFullRemoteStart() async {
+    if (_macFullRemoteMode.value != _MacFullRemoteMode.starting ||
+        _macFullRemoteActivating ||
+        !_macFullRemoteFullscreen ||
+        !_isMacOSKeyboardContextActive) return;
+    if (!_macFullRemoteCanStart) {
+      _pauseMacFullRemote();
+      return;
+    }
+    final request = _macFullRemoteRequest;
+    _macFullRemoteActivating = true;
+    try {
+      await _setMacFullRemoteNativeMode('active');
+      if (!mounted || request != _macFullRemoteRequest) return;
+      if (!_macFullRemoteCanStart || !_isMacOSKeyboardContextActive) {
+        _pauseMacFullRemote();
+        return;
+      }
+      _ffi.inputModel.setMacFullRemotePaused(false);
+      _macFullRemoteMode.value = _MacFullRemoteMode.active;
+      _macOSLocalFocusLost = false;
+      _syncMacOSKeyboardGrab(reassert: true, allowInactiveLifecycle: true);
+      _updateMacPhasedScroll();
+    } catch (error) {
+      debugPrint('Arm macOS full remote mode: $error');
+      if (mounted && request == _macFullRemoteRequest) _pauseMacFullRemote();
+    } finally {
+      _macFullRemoteActivating = false;
+      if (mounted && request != _macFullRemoteRequest) {
+        unawaited(_finishMacFullRemoteStart());
+      }
+    }
+  }
+
+  void _pauseMacFullRemote({bool leaveFullscreen = true}) {
+    final mode = _macFullRemoteMode.value;
+    if (mode == _MacFullRemoteMode.normal ||
+        mode == _MacFullRemoteMode.paused) return;
+    ++_macFullRemoteRequest;
+    _macFullRemoteMode.value = _MacFullRemoteMode.paused;
+    _updateMacPhasedScroll();
+    _macOSFullScreenFocusRecovery.cancel();
+    _macOSExplicitFocusRequestPending = false;
+    _macOSLocalFocusLost = true;
+    _ffi.inputModel.setMacFullRemotePaused(true);
+    _macOSInputActive = false;
+    _rawKeyFocusNode.unfocus();
+    _setMacFullRemoteNativeMode('paused');
+    if (leaveFullscreen && _isSelectedTab) {
+      final controller = WindowController.fromWindowId(stateGlobal.windowId);
+      controller.setFullscreen(false).catchError((Object error) {
+        debugPrint('Leave macOS full remote mode: $error');
+      });
+    }
+  }
+
+  Widget _buildMacFullRemoteButton(BuildContext context) {
+    return Obx(() {
+      final mode = _macFullRemoteMode.value;
+      final peer = _ffi.ffiModel.pi;
+      final peerReady = peer.isSet.value;
+      if (mode == _MacFullRemoteMode.normal &&
+          (!peerReady || peer.platform != kPeerPlatformMacOS)) {
+        return const SizedBox.shrink();
+      }
+      final alias =
+          bind.mainGetPeerOptionSync(id: widget.id, key: 'alias').trim();
+      final peerName = [alias, peer.hostname.trim()]
+          .firstWhere((name) => name.isNotEmpty, orElse: () => widget.id);
+      final (String label, VoidCallback action) = switch (mode) {
+        _MacFullRemoteMode.normal =>
+          ('Start full remote control', _startMacFullRemote),
+        _MacFullRemoteMode.starting => ('Cancel', _pauseMacFullRemote),
+        _MacFullRemoteMode.active => ('Return to this Mac', _pauseMacFullRemote),
+        _MacFullRemoteMode.paused =>
+          ('Resume remote control', _startMacFullRemote),
+      };
+      final stopping = mode == _MacFullRemoteMode.active ||
+          mode == _MacFullRemoteMode.starting;
+      final toggle = Tooltip(
+        message: mode == _MacFullRemoteMode.active
+            ? '${translate(label)} (⌃⌥⇧Esc)'
+            : translate(label),
+        child: TextButton(
+          onPressed: stopping || _macFullRemoteCanStart ? action : null,
+          child: Text(translate(label)),
+        ),
+      );
+      final status = switch (mode) {
+        _MacFullRemoteMode.normal => null,
+        _MacFullRemoteMode.starting => 'Entering full screen',
+        _MacFullRemoteMode.active => 'Remote control active',
+        _MacFullRemoteMode.paused => 'Local input active',
+      };
+      final showActions = mode == _MacFullRemoteMode.active &&
+          bind.sessionGetToggleOptionSync(
+              sessionId: sessionId, arg: 'macos-desktop-actions-v1');
+      return Row(mainAxisSize: MainAxisSize.min, children: [
+        Padding(
+          padding: const EdgeInsets.only(left: 8),
+          child: Tooltip(
+            message: peerName,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 128),
+              child: Text(
+                peerName,
+                style: Theme.of(context).textTheme.labelMedium,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ),
+        ),
+        if (status != null)
+          Padding(
+            padding: const EdgeInsets.only(left: 8),
+            child: Text(translate(status),
+                style: Theme.of(context).textTheme.labelSmall),
+          ),
+        toggle,
+        if (showActions) PopupMenuButton<String>(
+          tooltip: translate('Remote desktop actions'),
+          icon: const Icon(Icons.desktop_windows_outlined, size: 18),
+          onSelected: (action) {
+            if (_macFullRemoteMode.value == _MacFullRemoteMode.active &&
+                _macFullRemoteCanStart) {
+              bind.sessionSendMouse(
+                sessionId: sessionId,
+                msg: jsonEncode({'type': 'mac_desktop_action', 'action': action}),
+              );
+            }
+          },
+          itemBuilder: (_) => [
+            for (final (action, title) in const [
+              ('space_left', 'Previous desktop'),
+              ('space_right', 'Next desktop'),
+              ('mission_control', 'Mission Control'),
+              ('app_expose', 'App Exposé'),
+            ])
+              PopupMenuItem(value: action, child: Text(translate(title))),
+          ],
+        ),
+      ]);
+    });
+  }
+
   void _onMacOSTabStateChanged(DesktopTabState _) {
     if (!_isSelectedTab) {
+      _pauseMacFullRemote(leaveFullscreen: false);
       _macOSFullScreenFocusRecovery.cancel();
       _syncMacOSKeyboardGrab();
       return;
@@ -314,6 +588,7 @@ class _RemotePageState extends State<RemotePage>
   }
 
   void _releaseMacOSRemoteInput() {
+    _pauseMacFullRemote(leaveFullscreen: false);
     _macOSFullScreenFocusRecovery.cancel();
     _macOSExplicitFocusRequestPending = false;
     _macOSInputSuppressed = true;
@@ -363,6 +638,9 @@ class _RemotePageState extends State<RemotePage>
     // compensates when macOS omits PointerEnter during a Space switch.
     final shouldFocus = lifecycleAllowsInput &&
         _isMacOSKeyboardContextActive &&
+        _keyboardEnabled.value &&
+        !_ffi.ffiModel.viewOnly &&
+        !_macFullRemoteBlocksInput &&
         !_macOSInputSuppressed &&
         _blockableOverlayState.middleBlocked.isFalse &&
         _cursorOverImage.value &&
@@ -404,6 +682,7 @@ class _RemotePageState extends State<RemotePage>
     // window focus is authoritative here; a later blur cancels this generation
     // before an off-screen window can restore input.
     final shouldInferPointerInside = !_cursorOverImage.value &&
+        _macFullRemoteMode.value == _MacFullRemoteMode.normal &&
         allowHiddenLifecycle &&
         stateGlobal.fullscreen.isTrue &&
         contextActive;
@@ -462,6 +741,12 @@ class _RemotePageState extends State<RemotePage>
     super.didChangeAppLifecycleState(state);
     if (!isMacOS || _macOSLifecycleState == state) return;
     _macOSLifecycleState = state;
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached ||
+        (state == AppLifecycleState.hidden &&
+            _macFullRemoteMode.value == _MacFullRemoteMode.active)) {
+      _pauseMacFullRemote(leaveFullscreen: false);
+    }
     if (state == AppLifecycleState.resumed) {
       _syncMacOSKeyboardGrab(reassert: true);
     } else if (_macOSInputActive) {
@@ -490,6 +775,9 @@ class _RemotePageState extends State<RemotePage>
       _isWindowBlur = true;
     }
     if (isMacOS) {
+      if (_macFullRemoteMode.value == _MacFullRemoteMode.active) {
+        _pauseMacFullRemote(leaveFullscreen: false);
+      }
       _macOSFullScreenFocusRecovery.cancel();
       // A blur or Space switch may not emit PointerExit, so cursor state alone
       // cannot prevent the old remote surface from reclaiming the keyboard.
@@ -520,6 +808,7 @@ class _RemotePageState extends State<RemotePage>
     }
     if (isMacOS) stateGlobal.getInputSource(force: true);
     stateGlobal.isFocused.value = true;
+    if (isMacOS) unawaited(_finishMacFullRemoteStart());
 
     // Normal macOS windows wait for PointerEnter or PointerDown. A focused
     // fullscreen Space queues delayed recovery; if this window blurs again, the
@@ -620,6 +909,7 @@ class _RemotePageState extends State<RemotePage>
     super.onWindowMinimize();
     WakelockManager.disable(_uniqueKey);
     if (isMacOS) {
+      _pauseMacFullRemote(leaveFullscreen: false);
       _macOSFullScreenFocusRecovery.cancel();
       _isWindowBlur = true;
       _cursorOverImage.value = false;
@@ -636,7 +926,16 @@ class _RemotePageState extends State<RemotePage>
   void onWindowEnterFullScreen() {
     super.onWindowEnterFullScreen();
     if (isMacOS) {
-      stateGlobal.setFullscreen(true);
+      stateGlobal.setFullscreen(true, procWnd: false);
+      _macFullRemoteFullscreen = true;
+      final requested = _macFullRemoteEnteringFullscreen;
+      _macFullRemoteEnteringFullscreen = false;
+      if (requested && _macFullRemoteMode.value == _MacFullRemoteMode.paused &&
+          _isSelectedTab) {
+        stateGlobal.setFullscreen(false);
+        return;
+      }
+      unawaited(_finishMacFullRemoteStart());
       _queueMacOSKeyboardAfterFullScreen();
     }
   }
@@ -645,7 +944,10 @@ class _RemotePageState extends State<RemotePage>
   void onWindowLeaveFullScreen() {
     super.onWindowLeaveFullScreen();
     if (isMacOS) {
-      stateGlobal.setFullscreen(false);
+      stateGlobal.setFullscreen(false, procWnd: false);
+      _macFullRemoteFullscreen = false;
+      _macFullRemoteEnteringFullscreen = false;
+      _pauseMacFullRemote(leaveFullscreen: false);
       _queueMacOSKeyboardAfterFullScreen();
     }
   }
@@ -657,9 +959,13 @@ class _RemotePageState extends State<RemotePage>
     // https://github.com/flutter/flutter/issues/64935
     if (isMacOS) {
       // Tab moves release before transfer to avoid a late retained-session leave.
+      _ffi.ffiModel.removeListener(_syncMacOSKeyboardGrab);
       if (closeSession) {
         _releaseMacOSRemoteInput();
       }
+      _ffi.inputModel.onMacFullRemoteRelease = null;
+      HardwareKeyboard.instance.removeHandler(_handleMacFullRemoteEscape);
+      _macPhasedScroll?.dispose();
       _tabStateSubscription?.cancel();
       WidgetsBinding.instance.removeObserver(this);
     }
@@ -729,6 +1035,15 @@ class _RemotePageState extends State<RemotePage>
             }
           },
           setRemoteState: setState,
+          macFullRemoteControl:
+              isMacOS ? _buildMacFullRemoteButton(context) : null,
+          keepMacFullRemoteControlVisible: () =>
+              _macFullRemoteMode.value != _MacFullRemoteMode.normal,
+          onBoundsChanged: (bounds) {
+            if (_macFullRemoteToolbarBounds == bounds) return;
+            _macFullRemoteToolbarBounds = bounds;
+            _updateMacPhasedScroll();
+          },
         );
 
     bodyWidget() {
@@ -804,6 +1119,9 @@ class _RemotePageState extends State<RemotePage>
       body: Obx(() {
         final imageReady = _ffi.ffiModel.pi.isSet.isTrue &&
             _ffi.ffiModel.waitForFirstImage.isFalse;
+        if (isMacOS && _macFullRemoteMode.value == _MacFullRemoteMode.active) {
+          _updateMacPhasedScroll();
+        }
         if (imageReady) {
           // If the privacy mode(disable physical displays) is switched,
           // we should not dismiss the dialog immediately.
@@ -852,6 +1170,7 @@ class _RemotePageState extends State<RemotePage>
 
     _cursorOverImage.value = true;
     _firstEnterImage.value = true;
+    _updateMacPhasedScroll();
     if (_onEnterOrLeaveImage4Toolbar != null) {
       try {
         _onEnterOrLeaveImage4Toolbar!(true);
@@ -885,12 +1204,15 @@ class _RemotePageState extends State<RemotePage>
   void leaveView(PointerExitEvent evt) {
     _ffi.canvasModel.disableEdgeScroll();
 
-    if (_ffi.ffiModel.keyboard) {
+    if (_ffi.ffiModel.keyboard &&
+        (_macFullRemoteMode.value != _MacFullRemoteMode.active ||
+            _macFullRemoteToolbarBounds?.contains(evt.position) != true)) {
       _ffi.inputModel.tryMoveEdgeOnExit(evt.position);
     }
 
     _cursorOverImage.value = false;
     _firstEnterImage.value = false;
+    _updateMacPhasedScroll();
     if (_onEnterOrLeaveImage4Toolbar != null) {
       try {
         _onEnterOrLeaveImage4Toolbar!(false);
@@ -923,7 +1245,7 @@ class _RemotePageState extends State<RemotePage>
     PointerEnterEventListener? onEnter,
     PointerExitEventListener? onExit,
   ) {
-    return RawPointerMouseRegion(
+    final region = RawPointerMouseRegion(
       onEnter: onEnter,
       onExit: onExit,
       onPointerDown: (event) {
@@ -956,6 +1278,8 @@ class _RemotePageState extends State<RemotePage>
       inputModel: _ffi.inputModel,
       child: child,
     );
+    if (!isMacOS || onEnter == null || onExit == null) return region;
+    return KeyedSubtree(key: _macPhasedScrollCanvasKey, child: region);
   }
 
   Widget getBodyForDesktop(BuildContext context) {

@@ -834,5 +834,16 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Enable Unicode input", "Unicode 入力を有効にする"),
         ("unicode-input-tip", "KeePassXC Auto-Type などのツールが送信する Unicode テキストを取り込みます。入力ソース 1 が必要です。"),
         ("Remote terminal access requires an active desktop session", "ターミナルへのリモートアクセスには、アクティブなデスクトップセッションが必要です"),
+        ("Start full remote control", "完全リモートを開始"),
+        ("Return to this Mac", "このMacに戻る"),
+        ("Resume remote control", "操作を再開"),
+        ("Remote desktop actions", "接続先の画面操作"),
+        ("Previous desktop", "前のデスクトップ"),
+        ("Next desktop", "次のデスクトップ"),
+        ("Mission Control", "Mission Control"),
+        ("App Exposé", "App Exposé"),
+        ("Entering full screen", "全画面に切り替え中"),
+        ("Remote control active", "リモート操作中"),
+        ("Local input active", "このMacを操作中"),
     ].iter().cloned().collect();
 }

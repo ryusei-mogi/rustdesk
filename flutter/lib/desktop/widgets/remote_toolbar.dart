@@ -444,6 +444,9 @@ class RemoteToolbar extends StatefulWidget {
   final Function(int, Function(bool)) onEnterOrLeaveImageSetter;
   final Function(int) onEnterOrLeaveImageCleaner;
   final Function(VoidCallback) setRemoteState;
+  final Widget? macFullRemoteControl;
+  final bool Function()? keepMacFullRemoteControlVisible;
+  final ValueChanged<Rect?>? onBoundsChanged;
 
   RemoteToolbar({
     Key? key,
@@ -453,6 +456,9 @@ class RemoteToolbar extends StatefulWidget {
     required this.onEnterOrLeaveImageSetter,
     required this.onEnterOrLeaveImageCleaner,
     required this.setRemoteState,
+    this.macFullRemoteControl,
+    this.keepMacFullRemoteControlVisible,
+    this.onBoundsChanged,
   }) : super(key: key);
 
   @override
@@ -690,10 +696,8 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
           !_dockingOptionsInitialized.value) {
         return const SizedBox.shrink();
       }
-      // If toolbar is hidden, return empty widget
-      if (hide.value) {
-        return const SizedBox.shrink();
-      }
+      final keepMacControl = widget.keepMacFullRemoteControlVisible?.call() == true;
+      if (hide.value && !keepMacControl) return const SizedBox.shrink();
       final edge = _edge.value;
       final isHorizontal = _isHorizontalEdge(edge);
 
@@ -705,6 +709,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
         if (ro is RenderBox && ro.hasSize) {
           final s = ro.size;
           if (_toolbarSize.value != s) _toolbarSize.value = s;
+          widget.onBoundsChanged?.call(ro.localToGlobal(Offset.zero) & s);
         }
       });
 
@@ -712,9 +717,14 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
         alignment: _alignmentForEdge(edge, _fraction.value),
         child: KeyedSubtree(
           key: _toolbarKey,
-          child: collapse.isFalse
-              ? _buildToolbar(context, edge, isHorizontal)
-              : _buildDraggableCollapse(context, edge, isHorizontal),
+          child: (hide.value && keepMacControl)
+              ? Material(
+                  borderRadius: _collapseHandleBorderRadius(edge),
+                  child: widget.macFullRemoteControl,
+                )
+              : collapse.isFalse
+                  ? _buildToolbar(context, edge, isHorizontal)
+                  : _buildDraggableCollapse(context, edge, isHorizontal),
         ),
       );
 
@@ -794,6 +804,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
             setFullscreen: _setFullscreen,
             setMinimize: _minimize,
             borderRadius: borderRadius,
+            macFullRemoteControl: widget.macFullRemoteControl,
           ),
         ),
       );
@@ -2589,11 +2600,16 @@ class _KeyboardMenu extends StatelessWidget {
               localKeyboardType(),
               inputSource(),
               Divider(),
-              viewMode(),
-              if ([kPeerPlatformWindows, kPeerPlatformMacOS, kPeerPlatformLinux]
-                  .contains(pi.platform))
-                showMyCursor(),
-              Divider(),
+              if (!isMacOS || isWeb) ...[
+                viewMode(),
+                if ([
+                  kPeerPlatformWindows,
+                  kPeerPlatformMacOS,
+                  kPeerPlatformLinux,
+                ].contains(pi.platform))
+                  showMyCursor(),
+                Divider(),
+              ],
               ...toolbarToggles(),
               ...mouseSpeed(),
               ...mobileActions(),
@@ -3331,6 +3347,7 @@ class _DraggableShowHide extends StatefulWidget {
 
   final Function(bool) setFullscreen;
   final Function() setMinimize;
+  final Widget? macFullRemoteControl;
 
   const _DraggableShowHide({
     Key? key,
@@ -3351,6 +3368,7 @@ class _DraggableShowHide extends StatefulWidget {
     required this.setFullscreen,
     required this.setMinimize,
     required this.borderRadius,
+    this.macFullRemoteControl,
   }) : super(key: key);
 
   @override
@@ -3610,6 +3628,7 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
                 ),
               ),
             )),
+        if (widget.macFullRemoteControl != null) widget.macFullRemoteControl!,
         if (!isMacOS && !isWebDesktop)
           Obx(() => Offstage(
                 offstage: isFullscreen.isFalse,

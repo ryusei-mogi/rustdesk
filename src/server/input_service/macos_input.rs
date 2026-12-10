@@ -2,15 +2,21 @@ use super::{active_mouse_, macos_pinch, QUEUE};
 use base::message_proto::{
     ControlKey, MacDesktopAction, MacPinchEvent, MacPinchPhase, MacScrollEvent, MacScrollPhase,
 };
+use cocoa::{
+    base::{id, nil, NO, YES},
+    foundation::NSString,
+};
 use core_graphics::{
     event::{CGEvent, CGEventFlags, CGEventTapLocation, EventField, KeyCode},
     event_source::{CGEventSource, CGEventSourceStateID},
     geometry::CGPoint,
 };
 use hbb_common::{libc, protobuf::EnumOrUnknown};
+use objc::{class, msg_send, rc::autoreleasepool, runtime::Class, sel, sel_impl};
 use std::{
     cell::RefCell,
     ffi::CStr,
+    path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
@@ -50,7 +56,7 @@ pub(in crate::server) struct MacInput {
 enum MacInputEvent {
     Scroll(ScrollEvent),
     Pinch(PinchEvent),
-    DesktopAction(u16),
+    DesktopAction { action: MacDesktopAction, key: u16 },
 }
 
 pub(in crate::server) fn macos_pinch_supported() -> bool {
@@ -105,10 +111,9 @@ impl MacInputSession {
         conn: i32,
         action: EnumOrUnknown<MacDesktopAction>,
     ) -> Option<MacInput> {
-        self.queue(
-            conn,
-            MacInputEvent::DesktopAction(desktop_action_key(action)?),
-        )
+        let action = action.enum_value().ok()?;
+        let key = desktop_action_key(action)?;
+        self.queue(conn, MacInputEvent::DesktopAction { action, key })
     }
 
     pub(in crate::server) fn pinch(
@@ -187,7 +192,7 @@ impl MacInput {
             match self.event {
                 MacInputEvent::Scroll(event) => self.post_scroll(event),
                 MacInputEvent::Pinch(event) => self.post_pinch(event),
-                MacInputEvent::DesktopAction(key) => {
+                MacInputEvent::DesktopAction { action, key } => {
                     POSTED.with(|posted| {
                         let mut posted = posted.borrow_mut();
                         if posted
@@ -199,7 +204,7 @@ impl MacInput {
                             }
                         }
                     });
-                    post_desktop_action(key);
+                    post_desktop_action(action, key);
                 }
             }
         });
@@ -287,9 +292,9 @@ impl Drop for MacInput {
     }
 }
 
-fn desktop_action_key(action: EnumOrUnknown<MacDesktopAction>) -> Option<u16> {
+fn desktop_action_key(action: MacDesktopAction) -> Option<u16> {
     use MacDesktopAction::*;
-    match action.enum_value().ok()? {
+    match action {
         MacDesktopNone => None,
         MacDesktopPreviousSpace => Some(KeyCode::LEFT_ARROW),
         MacDesktopNextSpace => Some(KeyCode::RIGHT_ARROW),
@@ -309,7 +314,46 @@ fn desktop_action_events(key: u16) -> Option<[CGEvent; 2]> {
     Some([press, release])
 }
 
-fn post_desktop_action(key: u16) {
+fn open_mission_control(mode: &str) -> bool {
+    const APP: &str = "/System/Applications/Mission Control.app";
+    let Some(configuration_class) = Class::get("NSWorkspaceOpenConfiguration") else {
+        return false;
+    };
+    if !Path::new(APP).is_dir() {
+        return false;
+    }
+    autoreleasepool(|| unsafe {
+        let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let configuration: id = msg_send![configuration_class, configuration];
+        let path: id = msg_send![NSString::alloc(nil).init_str(APP), autorelease];
+        let mode: id = msg_send![NSString::alloc(nil).init_str(mode), autorelease];
+        let url: id = msg_send![class!(NSURL), fileURLWithPath: path];
+        let args: id = msg_send![class!(NSArray), arrayWithObject: mode];
+        let () = msg_send![configuration, setActivates: NO];
+        let () = msg_send![configuration, setCreatesNewApplicationInstance: YES];
+        let () = msg_send![configuration, setArguments: args];
+        let () = msg_send![workspace, openApplicationAtURL: url configuration: configuration completionHandler: nil];
+    });
+    true
+}
+
+fn post_desktop_action(action: MacDesktopAction, key: u16) {
+    // The built-in app asks Dock to open the requested view in the current
+    // login session. Launch it in the background so App Exposé uses the
+    // application that is already frontmost.
+    let mode = match action {
+        MacDesktopAction::MacDesktopMissionControl => Some("0"),
+        MacDesktopAction::MacDesktopAppExpose => Some("2"),
+        _ => None,
+    };
+    if mode.is_some_and(open_mission_control) {
+        hbb_common::throttled_log!(
+            std::time::Duration::from_millis(500),
+            debug,
+            "macOS remote desktop action requested from the Mission Control app"
+        );
+        return;
+    }
     let submitted = desktop_action_events(key)
         .map(|events| {
             for event in events {
@@ -576,22 +620,24 @@ mod tests {
     #[test]
     fn desktop_action_whitelist_maps_only_control_arrow_shortcuts() {
         use MacDesktopAction::*;
-        assert_eq!(desktop_action_key(MacDesktopNone.into()), None);
-        assert_eq!(desktop_action_key(EnumOrUnknown::from_i32(5)), None);
+        assert_eq!(desktop_action_key(MacDesktopNone), None);
+        assert!(Arc::new(MacInputSession::default())
+            .desktop_action(1, EnumOrUnknown::from_i32(5))
+            .is_none());
         assert_eq!(
-            desktop_action_key(MacDesktopPreviousSpace.into()),
+            desktop_action_key(MacDesktopPreviousSpace),
             Some(KeyCode::LEFT_ARROW)
         );
         assert_eq!(
-            desktop_action_key(MacDesktopNextSpace.into()),
+            desktop_action_key(MacDesktopNextSpace),
             Some(KeyCode::RIGHT_ARROW)
         );
         assert_eq!(
-            desktop_action_key(MacDesktopMissionControl.into()),
+            desktop_action_key(MacDesktopMissionControl),
             Some(KeyCode::UP_ARROW)
         );
         assert_eq!(
-            desktop_action_key(MacDesktopAppExpose.into()),
+            desktop_action_key(MacDesktopAppExpose),
             Some(KeyCode::DOWN_ARROW)
         );
     }

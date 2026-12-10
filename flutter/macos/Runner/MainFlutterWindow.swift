@@ -73,11 +73,11 @@ private final class MacPhasedScrollCapture: NSObject {
 
     // DockControl's WindowServer layout is private. Restrict its use to the
     // OS family on which these fields were observed in the companion prototype.
+    private static let companionGestureEventType: UInt32 = 29
     private static let dockEventType: UInt32 = 30
     private static let rawEventType = CGEventField(rawValue: 55)
-    private static let gestureEventMask = (28...34).reduce(CGEventMask(0)) { mask, type in
-        mask | (CGEventMask(1) << type)
-    }
+    private static let gestureEventMask = (CGEventMask(1) << companionGestureEventType)
+        | (CGEventMask(1) << dockEventType)
     private static let dockSubtype = CGEventField(rawValue: 110)
     private static let dockAxis = CGEventField(rawValue: 123)
     private static let dockProgress = CGEventField(rawValue: 124)
@@ -351,18 +351,23 @@ private final class MacPhasedScrollCapture: NSObject {
         }
         // The WindowServer can deliver DockControl through a gesture alias.
         let rawType = Self.rawEventType.map { event.getIntegerValueField($0) }
-        guard dockTap != nil,
-              type.rawValue == Self.dockEventType || rawType == Int64(Self.dockEventType),
+        let isDockControl = type.rawValue == Self.dockEventType || rawType == Int64(Self.dockEventType)
+        let isCompanion = !isDockControl && dockSwipe != nil &&
+            (type.rawValue == Self.companionGestureEventType || rawType == Int64(Self.companionGestureEventType))
+        guard (isDockControl || isCompanion), dockTap != nil,
               let view = view, let window = view.window, window.isKeyWindow,
               NSApplication.shared.isActive, window.attachedSheet == nil,
-              let token = token,
-              let subtype = Self.dockSubtype, let axisField = Self.dockAxis,
-              let phaseField = Self.dockPhase, let progressField = Self.dockProgress,
-              event.getIntegerValueField(subtype) == 23 else { return false }
+              let token = token else { return false }
         if IsSecureEventInputEnabled() {
             dockSwipe = nil
             return false
         }
+        // A DockControl event travels with an ordinary gesture event. Once a
+        // remote swipe owns the sequence, keep its companion away from Dock too.
+        if isCompanion { return true }
+        guard let subtype = Self.dockSubtype, let axisField = Self.dockAxis,
+              let phaseField = Self.dockPhase, let progressField = Self.dockProgress,
+              event.getIntegerValueField(subtype) == 23 else { return false }
         let axis = event.getIntegerValueField(axisField)
         guard axis == 1 || axis == 2 else { return false }
         switch event.getIntegerValueField(phaseField) {

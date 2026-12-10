@@ -262,6 +262,14 @@ pub fn session_get_toggle_option(session_id: SessionID, arg: String) -> Option<b
 }
 
 pub fn session_get_toggle_option_sync(session_id: SessionID, arg: String) -> SyncReturn<bool> {
+    if arg == "macos-full-remote-active" {
+        #[cfg(target_os = "macos")]
+        return SyncReturn(crate::keyboard::client::is_macos_full_remote_mode_active(
+            &session_id,
+        ));
+        #[cfg(not(target_os = "macos"))]
+        return SyncReturn(false);
+    }
     if arg == "macos-phased-scroll-v1" {
         #[cfg(target_os = "macos")]
         return SyncReturn(sessions::get_session_by_session_id(&session_id).is_some_and(|session| {
@@ -2029,17 +2037,42 @@ pub fn session_send_mouse(session_id: SessionID, msg: String) {
         match m.get("type").map(String::as_str) {
             Some("mac_scroll" | "mac_scroll_cancel") => {
                 #[cfg(target_os = "macos")]
-                let _ = send_macos_phased_scroll(session_id, &m);
+                {
+                    let accepted = send_macos_phased_scroll(session_id, &m).is_some();
+                    if m.get("phase").is_some_and(|phase| phase == "1") {
+                        hbb_common::throttled_log!(
+                            std::time::Duration::from_millis(500),
+                            debug,
+                            "macOS remote input scroll began, accepted for dispatch: {accepted}"
+                        );
+                    }
+                }
                 return;
             }
             Some("mac_desktop_action") => {
                 #[cfg(target_os = "macos")]
-                let _ = send_macos_desktop_action(session_id, &m);
+                {
+                    let accepted = send_macos_desktop_action(session_id, &m).is_some();
+                    hbb_common::throttled_log!(
+                        std::time::Duration::from_millis(500),
+                        debug,
+                        "macOS remote input desktop action, accepted for dispatch: {accepted}"
+                    );
+                }
                 return;
             }
             Some("mac_pinch" | "mac_pinch_cancel") => {
                 #[cfg(target_os = "macos")]
-                let _ = send_macos_pinch(session_id, &m);
+                {
+                    let accepted = send_macos_pinch(session_id, &m).is_some();
+                    if m.get("phase").is_some_and(|phase| phase == "1") {
+                        hbb_common::throttled_log!(
+                            std::time::Duration::from_millis(500),
+                            debug,
+                            "macOS remote input pinch began, accepted for dispatch: {accepted}"
+                        );
+                    }
+                }
                 return;
             }
             _ => {}

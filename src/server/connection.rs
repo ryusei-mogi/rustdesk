@@ -2632,7 +2632,31 @@ impl Connection<'_> {
 
     #[cfg(target_os = "macos")]
     fn input_macos_pointer(&mut self, msg: &PointerDeviceEvent) {
-        if !self.supports_macos_input() || !self.peer_keyboard_enabled() {
+        use pointer_device_event::Union;
+
+        let start = match msg.union.as_ref() {
+            Some(Union::MacDesktopAction(_)) => Some("desktop action"),
+            Some(Union::MacScrollEvent(event))
+                if event.phase.enum_value() == Ok(MacScrollPhase::MacScrollBegan) =>
+            {
+                Some("scroll began")
+            }
+            Some(Union::MacPinchEvent(event))
+                if event.phase.enum_value() == Ok(MacPinchPhase::MacPinchBegan) =>
+            {
+                Some("pinch began")
+            }
+            _ => None,
+        };
+        let allowed = self.supports_macos_input() && self.peer_keyboard_enabled();
+        if let Some(kind) = start {
+            hbb_common::throttled_log!(
+                Duration::from_millis(500),
+                debug,
+                "macOS remote input {kind}, received with permission: {allowed}"
+            );
+        }
+        if !allowed {
             return;
         }
         let conn = self.inner.id();

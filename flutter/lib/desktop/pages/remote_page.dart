@@ -443,6 +443,11 @@ class _RemotePageState extends State<RemotePage>
         _pauseMacFullRemote();
         return;
       }
+      if (!bind.sessionGetToggleOptionSync(
+          sessionId: sessionId, arg: 'macos-full-remote-active')) {
+        _pauseMacFullRemote();
+        return;
+      }
       _ffi.inputModel.setMacFullRemotePaused(false);
       _macFullRemoteMode.value = _MacFullRemoteMode.active;
       _macOSLocalFocusLost = false;

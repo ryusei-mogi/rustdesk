@@ -298,20 +298,30 @@ fn desktop_action_key(action: EnumOrUnknown<MacDesktopAction>) -> Option<u16> {
     }
 }
 
-fn post_desktop_action(key: u16) {
-    let Ok(source) = CGEventSource::new(CGEventSourceStateID::Private) else {
-        return;
-    };
-    let (Ok(press), Ok(release)) = (
-        CGEvent::new_keyboard_event(source.clone(), key, true),
-        CGEvent::new_keyboard_event(source, key, false),
-    ) else {
-        return;
-    };
-    for event in [press, release] {
-        event.set_flags(CGEventFlags::CGEventFlagControl);
-        event.post(CGEventTapLocation::HID);
+fn desktop_action_events(key: u16) -> Option<[CGEvent; 2]> {
+    let source = CGEventSource::new(CGEventSourceStateID::Private).ok()?;
+    let press = CGEvent::new_keyboard_event(source.clone(), key, true).ok()?;
+    let release = CGEvent::new_keyboard_event(source, key, false).ok()?;
+    for event in [&press, &release] {
+        // macOS symbolic hotkeys include the numeric-pad flag on arrow keys.
+        event.set_flags(CGEventFlags::CGEventFlagControl | CGEventFlags::CGEventFlagNumericPad);
     }
+    Some([press, release])
+}
+
+fn post_desktop_action(key: u16) {
+    let submitted = desktop_action_events(key)
+        .map(|events| {
+            for event in events {
+                event.post(CGEventTapLocation::HID);
+            }
+        })
+        .is_some();
+    hbb_common::throttled_log!(
+        std::time::Duration::from_millis(500),
+        debug,
+        "macOS remote desktop action submitted to Quartz: {submitted}"
+    );
 }
 
 thread_local! {
@@ -584,6 +594,16 @@ mod tests {
             desktop_action_key(MacDesktopAppExpose.into()),
             Some(KeyCode::DOWN_ARROW)
         );
+    }
+
+    #[test]
+    fn desktop_shortcut_marks_both_arrow_events_as_numeric_pad() {
+        let events = desktop_action_events(KeyCode::UP_ARROW).unwrap();
+        for event in events {
+            assert!(event
+                .get_flags()
+                .contains(CGEventFlags::CGEventFlagControl | CGEventFlags::CGEventFlagNumericPad));
+        }
     }
 
     #[test]

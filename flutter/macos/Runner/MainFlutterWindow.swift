@@ -112,6 +112,7 @@ private final class MacPhasedScrollCapture: NSObject {
               let wantsPinch = args["pinch"] as? Bool,
               let wantsDesktopActions = args["desktop_actions"] as? Bool,
               let bounds = args["excluded"] as? [Any], bounds.count <= 40 else {
+            NSLog("[RustDesk] macOS remote input capture is missing a window or valid input area")
             if self.token == token { stop() }
             return false
         }
@@ -120,7 +121,8 @@ private final class MacPhasedScrollCapture: NSObject {
             if self.token == token { stop() }
             return false
         }
-        if self.token != token || self.view !== view {
+        let newCapture = self.token != token || self.view !== view
+        if newCapture {
             stop()
         }
 
@@ -140,6 +142,10 @@ private final class MacPhasedScrollCapture: NSObject {
         if !wantsPinch { stopPinch() }
         if wantsDesktopActions && dockTap == nil { startDockSwipe() }
         if !wantsDesktopActions { stopDockSwipe() }
+        if newCapture {
+            NSLog("[RustDesk] macOS remote input capture scroll=%d pinch=%d swipe=%d",
+                  monitor != nil ? 1 : 0, pinchMonitor != nil ? 1 : 0, dockTap != nil ? 1 : 0)
+        }
         guard monitor != nil || pinchMonitor != nil || dockTap != nil else { return false }
         self.view = view
         self.token = token

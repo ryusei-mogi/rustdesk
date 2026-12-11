@@ -1300,18 +1300,16 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
     let evt_type = evt.mask & MOUSE_TYPE_MASK;
     let mut en = ENIGO.lock().unwrap();
     #[cfg(target_os = "macos")]
+    let apply_button_flags = matches!(evt_type, MOUSE_TYPE_DOWN | MOUSE_TYPE_UP);
+    #[cfg(target_os = "macos")]
     en.set_ignore_flags(enigo_ignore_flags());
     #[cfg(not(target_os = "macos"))]
     let mut to_release = Vec::new();
     if evt_type == MOUSE_TYPE_DOWN {
         fix_modifiers(&evt.modifiers[..], &mut en, 0);
-        #[cfg(target_os = "macos")]
-        en.reset_flag();
+        #[cfg(not(target_os = "macos"))]
         for ref ck in evt.modifiers.iter() {
             if let Some(key) = MODIFIER_MAP.get(&ck.value()) {
-                #[cfg(target_os = "macos")]
-                en.add_flag(key);
-                #[cfg(not(target_os = "macos"))]
                 if key != &Key::CapsLock && key != &Key::NumLock {
                     if !get_modifier_state(key.clone(), &mut en) {
                         en.key_down(key.clone()).ok();
@@ -1320,6 +1318,18 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
                         to_release.push(key);
                     }
                 }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if apply_button_flags {
+        // The click packet carries its own modifiers. In Map and Translate modes,
+        // a mouse event otherwise uses the modifiers left in the macOS session.
+        en.set_ignore_flags(false);
+        en.reset_flag();
+        for modifier in &evt.modifiers {
+            if let Some(key) = MODIFIER_MAP.get(&modifier.value()) {
+                en.add_flag(key);
             }
         }
     }
@@ -1471,6 +1481,10 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
             }
         }
         _ => {}
+    }
+    #[cfg(target_os = "macos")]
+    if apply_button_flags {
+        en.set_ignore_flags(enigo_ignore_flags());
     }
     #[cfg(not(target_os = "macos"))]
     for key in to_release {

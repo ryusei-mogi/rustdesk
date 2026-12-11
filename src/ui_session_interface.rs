@@ -1274,6 +1274,23 @@ impl<T: InvokeUiSession> Session<T> {
             keyboard::client::get_modifiers_state(alt, ctrl, shift, command);
         let is_left = (mask & (MOUSE_BUTTON_LEFT << 3)) > 0;
         let is_right = (mask & (MOUSE_BUTTON_RIGHT << 3)) > 0;
+        #[cfg(all(feature = "flutter", target_os = "macos"))]
+        let (alt, ctrl, shift, command) =
+            if (is_left ^ is_right) && matches!(event_type, MOUSE_TYPE_DOWN | MOUSE_TYPE_UP) {
+                use core_graphics::event::CGEventFlags;
+
+                // A captured key-up can miss the Flutter or native modifier cache.
+                // Stale Control turns an ordinary macOS click into a secondary click.
+                let flags = keyboard::macos_physical_modifier_flags();
+                (
+                    flags.contains(CGEventFlags::CGEventFlagAlternate),
+                    flags.contains(CGEventFlags::CGEventFlagControl),
+                    flags.contains(CGEventFlags::CGEventFlagShift),
+                    flags.contains(CGEventFlags::CGEventFlagCommand),
+                )
+            } else {
+                (alt, ctrl, shift, command)
+            };
         if is_left ^ is_right {
             let swap_lr = self.get_toggle_option("swap-left-right-mouse".to_string());
             if swap_lr {

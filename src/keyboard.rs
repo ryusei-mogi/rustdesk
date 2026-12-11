@@ -916,7 +916,8 @@ fn should_block_relative_mouse_shortcut(key: Key, is_press: bool) -> bool {
 }
 
 #[cfg(all(feature = "flutter", target_os = "macos"))]
-fn macos_release_modifiers_pressed() -> bool {
+pub(crate) fn macos_physical_modifier_flags() -> core_graphics::event::CGEventFlags {
+    use core_graphics::event::CGEventFlags;
     use core_graphics::event_source::CGEventSourceStateID;
 
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -925,7 +926,14 @@ fn macos_release_modifiers_pressed() -> bool {
     }
     // Read physical modifiers, not the remote modifier cache. Releases and
     // local toolbar focus may have reset that cache while a key is still held.
-    macos_release_flags_match(unsafe { CGEventSourceFlagsState(CGEventSourceStateID::HIDSystemState) })
+    CGEventFlags::from_bits_truncate(unsafe {
+        CGEventSourceFlagsState(CGEventSourceStateID::HIDSystemState)
+    })
+}
+
+#[cfg(all(feature = "flutter", target_os = "macos"))]
+fn macos_release_modifiers_pressed() -> bool {
+    macos_release_flags_match(macos_physical_modifier_flags().bits())
 }
 
 #[cfg(all(feature = "flutter", target_os = "macos"))]

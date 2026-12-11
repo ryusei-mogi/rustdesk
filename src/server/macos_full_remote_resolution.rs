@@ -2,11 +2,15 @@ use std::sync::Mutex;
 
 use base::message_proto::{DisplayResolution, Resolution};
 use core_foundation::{
-    base::TCFType, boolean::CFBoolean, dictionary::CFDictionary, string::CFString,
+    array::CFArray,
+    base::{CFRetain, TCFType},
+    boolean::CFBoolean,
+    dictionary::CFDictionary,
+    string::CFString,
 };
 use core_graphics::display::{
-    kCGDisplayShowDuplicateLowResolutionModes, CGConfigureOption, CGDisplay, CGDisplayMode,
-    CGDisplayModeCopyPixelEncoding,
+    kCGDisplayShowDuplicateLowResolutionModes, CGConfigureOption, CGDisplay,
+    CGDisplayCopyAllDisplayModes, CGDisplayMode, CGDisplayModeCopyPixelEncoding,
 };
 use foreign_types::ForeignType;
 use hbb_common::{log, ResultType};
@@ -89,9 +93,11 @@ pub(super) fn fit(conn: i32, request: &DisplayResolution) {
         applied: applied.mode_id(),
     });
     log::info!(
-        "Fitted macOS remote display to {}x{}",
+        "Fitted macOS remote display to {}x{} for a {}x{} viewport",
         size.width,
-        size.height
+        size.height,
+        target.width,
+        target.height
     );
 }
 
@@ -145,7 +151,22 @@ fn display_modes(display: CGDisplay) -> Option<Vec<CGDisplayMode>> {
     let duplicate_modes =
         unsafe { CFString::wrap_under_get_rule(kCGDisplayShowDuplicateLowResolutionModes) };
     let options = CFDictionary::from_CFType_pairs(&[(duplicate_modes, CFBoolean::true_value())]);
-    CGDisplayMode::all_display_modes(display.id, options.as_concrete_TypeRef().cast())
+    let modes =
+        unsafe { CGDisplayCopyAllDisplayModes(display.id, options.as_concrete_TypeRef().cast()) };
+    if modes.is_null() {
+        return None;
+    }
+    let modes: CFArray = unsafe { CFArray::wrap_under_create_rule(modes) };
+    Some(
+        modes
+            .get_all_values()
+            .into_iter()
+            .map(|value| unsafe {
+                // The array owns its elements. Retain each mode before giving Rust ownership.
+                CGDisplayMode::from_ptr(CFRetain(value).cast_mut().cast())
+            })
+            .collect(),
+    )
 }
 
 fn pixel_encoding(mode: &CGDisplayMode) -> Option<CFString> {
@@ -208,6 +229,18 @@ pub(super) fn apply_manual_change(name: &str, resolution: &Resolution) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collected_modes_remain_valid_after_the_array_is_released() {
+        let display = CGDisplay::main();
+        let Some(current) = display.display_mode() else {
+            return;
+        };
+        for _ in 0..2 {
+            let modes = display_modes(display).unwrap();
+            assert!(modes.iter().any(|mode| mode.mode_id() == current.mode_id()));
+        }
+    }
 
     #[test]
     fn prefers_exact_then_similarly_proportioned_modes() {

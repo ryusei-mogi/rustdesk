@@ -386,8 +386,9 @@ private final class MacPhasedScrollCapture: NSObject {
             dockSwipe = nil
             if abs(stroke.progress) >= 0.12 {
                 let positive = stroke.progress > 0
+                // On macOS 27.2 the upward trackpad swipe reports negative vertical progress.
                 let action = axis == 1 ? (positive ? "space_left" : "space_right")
-                    : (positive ? "mission_control" : "app_expose")
+                    : (positive ? "app_expose" : "mission_control")
                 DispatchQueue.main.async { [weak self, weak window] in
                     guard let self = self, self.token == token, let window = window,
                           window.isKeyWindow, self.view?.window === window else { return }

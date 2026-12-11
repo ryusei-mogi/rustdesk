@@ -446,6 +446,34 @@ pub fn session_set_flutter_option(session_id: SessionID, k: String, v: String) {
             }
             return;
         }
+        #[cfg(target_os = "macos")]
+        if k == "macos-full-remote-fit-display" {
+            use base::message_proto::{DisplayResolution, Message, Misc, Resolution};
+            use crate::client::{Data, Interface};
+
+            if crate::keyboard::client::is_macos_full_remote_mode_active(&session_id)
+                && crate::keyboard::client::macos_session_allows_keyboard(&session)
+            {
+                if let Ok((display, width, height)) = serde_json::from_str::<(i32, i32, i32)>(&v)
+                {
+                    let mut misc = Misc::new();
+                    misc.set_macos_full_remote_resolution(DisplayResolution {
+                        display,
+                        resolution: Some(Resolution {
+                            width,
+                            height,
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    });
+                    let mut message = Message::new();
+                    message.set_misc(misc);
+                    session.send(Data::Message(message));
+                }
+            }
+            return;
+        }
         session.save_flutter_option(k, v);
     }
 }

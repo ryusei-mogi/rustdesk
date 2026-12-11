@@ -4253,6 +4253,12 @@ impl Connection<'_> {
                             self.change_resolution(Some(dr.display as _), &dr.resolution);
                         }
                     }
+                    #[cfg(target_os = "macos")]
+                    Some(misc::Union::MacosFullRemoteResolution(request)) => {
+                        if self.supports_macos_input() && self.peer_keyboard_enabled() {
+                            super::macos_full_remote_resolution::fit(self.inner.id(), &request);
+                        }
+                    }
                     Some(misc::Union::AutoAdjustFps(fps)) => video_service::VIDEO_QOS
                         .lock()
                         .unwrap()
@@ -5071,10 +5077,21 @@ impl Connection<'_> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn change_resolution(&mut self, d: Option<usize>, r: &Resolution) {
         if self.keyboard {
+            #[cfg(target_os = "macos")]
+            let _connections = AUTHED_CONNS.lock().unwrap();
             if let Ok(displays) = display_service::try_get_displays() {
                 let display_idx = d.unwrap_or(self.display_idx);
                 if let Some(display) = displays.get(display_idx) {
                     let name = display.name();
+                    #[cfg(target_os = "macos")]
+                    if let Some(result) =
+                        super::macos_full_remote_resolution::apply_manual_change(&name, r)
+                    {
+                        if let Err(error) = result {
+                            log::error!("Failed to change resolution of display '{}': {error}", name);
+                        }
+                        return;
+                    }
                     #[cfg(windows)]
                     if let Some(_ok) =
                         virtual_display_manager::rustdesk_idd::change_resolution_if_is_virtual_display(
@@ -6552,6 +6569,7 @@ impl Connection<'_> {
             Some(misc::Union::SelectedSid(_)) => "misc.selected_sid",
             Some(misc::Union::ChangeResolution(_)) => "misc.change_resolution",
             Some(misc::Union::ChangeDisplayResolution(_)) => "misc.change_display_resolution",
+            Some(misc::Union::MacosFullRemoteResolution(_)) => "misc.macos_full_remote_resolution",
             Some(misc::Union::MessageQuery(_)) => "misc.message_query",
             Some(misc::Union::FollowCurrentDisplay(_)) => "misc.follow_current_display",
             Some(misc::Union::SwitchSidesRequest(_)) => "misc.switch_sides_request",
@@ -7275,13 +7293,20 @@ mod raii {
             let printer = conn_type == crate::server::AuthConnType::Remote
                 && crate::is_support_remote_print(&lr.version)
                 && lr.my_platform == hbb_common::whoami::Platform::Windows.to_string();
-            AUTHED_CONNS.lock().unwrap().push(AuthedConn {
-                conn_id,
-                conn_type,
-                session_key,
-                sender,
-                printer,
-            });
+            {
+                let mut connections = AUTHED_CONNS.lock().unwrap();
+                #[cfg(target_os = "macos")]
+                if conn_type == AuthConnType::Remote {
+                    crate::server::macos_full_remote_resolution::peer_arriving(&connections);
+                }
+                connections.push(AuthedConn {
+                    conn_id,
+                    conn_type,
+                    session_key,
+                    sender,
+                    printer,
+                });
+            }
             Self::check_wake_lock();
             use std::sync::Once;
             static _ONCE: Once = Once::new();
@@ -7419,19 +7444,26 @@ mod raii {
             // Clear per-connection state to avoid stale behavior if conn ids are reused.
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             clear_relative_mouse_active(self.0);
-            AUTHED_CONNS.lock().unwrap().retain(|c| c.conn_id != self.0);
-            let remote_count = AUTHED_CONNS
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|c| c.conn_type == AuthConnType::Remote)
-                .count();
+            let remote_count = {
+                let mut connections = AUTHED_CONNS.lock().unwrap();
+                connections.retain(|c| c.conn_id != self.0);
+                let count = connections
+                    .iter()
+                    .filter(|c| c.conn_type == AuthConnType::Remote)
+                    .count();
+                #[cfg(target_os = "macos")]
+                if count == 0 {
+                    crate::server::macos_full_remote_resolution::restore_when_idle();
+                    display_service::restore_resolutions();
+                }
+                count
+            };
             if remote_count == 0 {
                 #[cfg(any(target_os = "windows", target_os = "linux"))]
                 {
                     *WALLPAPER_REMOVER.lock().unwrap() = None;
                 }
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos")))]
                 display_service::restore_resolutions();
                 #[cfg(windows)]
                 let _ = virtual_display_manager::reset_all();

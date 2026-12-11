@@ -453,6 +453,21 @@ class _RemotePageState extends State<RemotePage>
       _macOSLocalFocusLost = false;
       _syncMacOSKeyboardGrab(reassert: true, allowInactiveLifecycle: true);
       _updateMacPhasedScroll();
+      final view = View.of(context);
+      final size = view.physicalSize / view.devicePixelRatio;
+      final display = _ffi.ffiModel.pi.currentDisplay;
+      if (display >= 0 &&
+          size.width.isFinite &&
+          size.height.isFinite &&
+          !size.isEmpty) {
+        unawaited(bind.sessionSetFlutterOption(
+          sessionId: sessionId,
+          k: 'macos-full-remote-fit-display',
+          v: jsonEncode([display, size.width.round(), size.height.round()]),
+        ).catchError((Object error) {
+          debugPrint('Fit macOS full remote display: $error');
+        }));
+      }
     } catch (error) {
       debugPrint('Arm macOS full remote mode: $error');
       if (mounted && request == _macFullRemoteRequest) _pauseMacFullRemote();

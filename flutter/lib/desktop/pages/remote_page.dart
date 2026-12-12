@@ -656,8 +656,8 @@ class _RemotePageState extends State<RemotePage>
     final lifecycleAllowsInput = allowInactiveLifecycle ||
         _macOSLifecycleState == null ||
         _macOSLifecycleState == AppLifecycleState.resumed;
-    // Input stays pointer-gated except for focused fullscreen recovery, which
-    // compensates when macOS omits PointerEnter during a Space switch.
+    // Keep shortcuts and emergency release available over the toolbar while
+    // the selected full-remote canvas still owns keyboard focus.
     final shouldFocus = lifecycleAllowsInput &&
         _isMacOSKeyboardContextActive &&
         _keyboardEnabled.value &&
@@ -665,7 +665,8 @@ class _RemotePageState extends State<RemotePage>
         !_macFullRemoteBlocksInput &&
         !_macOSInputSuppressed &&
         _blockableOverlayState.middleBlocked.isFalse &&
-        _cursorOverImage.value &&
+        (_cursorOverImage.value ||
+            _macFullRemoteMode.value == _MacFullRemoteMode.active) &&
         !_macOSLocalFocusLost;
     final hasFocus = _rawKeyFocusNode.hasPrimaryFocus;
     final shouldActivateInput = shouldFocus && hasFocus;

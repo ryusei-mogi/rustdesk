@@ -104,6 +104,8 @@ pub mod client {
         full_remote_modes: HashMap<u128, bool>,
         #[cfg(all(feature = "flutter", target_os = "macos"))]
         released_macos_keys: std::collections::HashSet<Key>,
+        #[cfg(all(feature = "flutter", target_os = "macos"))]
+        mapped_owner: Option<u128>,
         #[cfg(windows)]
         unicode_packet: UnicodePacket,
         last_grab: Option<std::time::Instant>,
@@ -358,7 +360,9 @@ pub mod client {
         match mode {
             "active" => {
                 if let Some(previous) = gs.owner {
-                    if previous != id && gs.full_remote_modes.get(&previous) == Some(&true) {
+                    if previous == id && gs.full_remote_modes.get(&id) != Some(&true) {
+                        release_macos_keys(&mut gs, session_id);
+                    } else if previous != id && gs.full_remote_modes.get(&previous) == Some(&true) {
                         release_macos_grab(&mut gs, previous);
                     }
                 }
@@ -463,6 +467,10 @@ pub mod client {
 
     #[cfg(all(feature = "flutter", target_os = "macos"))]
     fn release_macos_keys(gs: &mut GrabOwnerState, session_id: SessionID) {
+        let mapped = gs.mapped_owner == Some(session_id.as_u128());
+        if mapped {
+            gs.mapped_owner = None;
+        }
         let pending = take_remote_keys();
         gs.released_macos_keys.extend(pending.keys().copied());
         let Some(session) = flutter::sessions::get_session_by_session_id(&session_id) else {
@@ -472,7 +480,11 @@ pub mod client {
             }
             return;
         };
-        let keyboard_mode = get_keyboard_mode_enum(&session.get_keyboard_mode());
+        let keyboard_mode = if mapped {
+            KeyboardMode::Map
+        } else {
+            get_keyboard_mode_enum(&session.get_keyboard_mode())
+        };
         let peer = session.peer_platform();
         let to_remote = peer.to_lowercase();
         let emit = |event: &Event| {
@@ -481,7 +493,7 @@ pub mod client {
             }
         };
         for (key, mut event) in pending {
-            if shortcuts::release_modifier_on_leave_for_session(&session_id, key) {
+            if !mapped && shortcuts::release_modifier_on_leave_for_session(&session_id, key) {
                 continue;
             }
             event.event_type = EventType::KeyRelease(key);
@@ -508,6 +520,23 @@ pub mod client {
             return None;
         }
         let mut gs = GRAB_STATE.lock().unwrap();
+        // A toolbar can temporarily take focus. Emergency release must not
+        // depend on a grab owner, a live connection or current permissions.
+        if key == Key::Escape && is_press && macos_release_modifiers_pressed() {
+            if let Some(id) = gs.full_remote_modes.iter().find_map(|(&id, &on)| on.then_some(id)) {
+                escape_swallowed.set(true);
+                gs.full_remote_modes.insert(id, false);
+                release_macos_grab(&mut gs, id);
+                gs.released_macos_keys.remove(&Key::Escape);
+                drop(gs);
+                flutter::push_session_event(
+                    &SessionID::from_u128(id),
+                    "exit_macos_full_remote_mode",
+                    vec![],
+                );
+                return None;
+            }
+        }
         let session = gs.owner.and_then(|owner| {
             let session_id = SessionID::from_u128(owner);
             flutter::sessions::get_session_by_session_id(&session_id)
@@ -531,27 +560,12 @@ pub mod client {
             }
             return None;
         }
-        if key == Key::Escape
-            && is_press
-            && gs.full_remote_modes.get(&owner) == Some(&true)
-            && !TO_RELEASE.lock().unwrap().contains_key(&key)
-            && macos_release_modifiers_pressed()
-        {
-            escape_swallowed.set(true);
-            gs.full_remote_modes.insert(owner, false);
-            release_macos_grab(&mut gs, owner);
-            drop(gs);
-            flutter::push_session_event(&session_id, "exit_macos_full_remote_mode", vec![]);
-            return None;
-        }
-        if super::should_block_relative_mouse_shortcut(key, is_press) {
-            return None;
-        }
-        // JIS Eisu and Kana select the peer's input source even in Translate mode.
-        if gs.full_remote_modes.get(&owner) == Some(&true)
-            && session.peer_platform() == "Mac OS"
-            && matches!(event.platform_code, 102 | 104)
-        {
+        // The emergency chord above always wins. In full remote mode the Mac
+        // peer owns both edges of every ordinary key, including RustDesk's
+        // own shortcuts and Option combinations that would translate to text.
+        let direct = gs.full_remote_modes.get(&owner) == Some(&true)
+            && session.peer_platform() == "Mac OS";
+        if direct && matches!(event.platform_code, 102 | 104) {
             if is_press {
                 let mut input = base::message_proto::KeyEvent::new();
                 input.mode = base::message_proto::KeyboardMode::Map.into();
@@ -561,6 +575,23 @@ pub mod client {
                 input.down = false;
                 session.send_key_event(&input);
             }
+            return None;
+        }
+        if direct {
+            if !is_long_press(&event) {
+                gs.mapped_owner = Some(owner);
+                for input in event_to_key_events(
+                    OS_LOWER_MACOS.to_owned(),
+                    &event,
+                    KeyboardMode::Map,
+                    None,
+                ) {
+                    session.send_key_event(&input);
+                }
+            }
+            return None;
+        }
+        if super::should_block_relative_mouse_shortcut(key, is_press) {
             return None;
         }
         process_event_with_session(
@@ -2063,6 +2094,42 @@ impl UnicodePacket {
 #[cfg(test)]
 mod tests {
     use super::UnicodePacket;
+
+    #[cfg(all(feature = "flutter", target_os = "macos"))]
+    #[test]
+    fn macos_full_remote_shortcut_keys_keep_both_physical_edges() {
+        use super::*;
+        // Option-M, Command-Shift-5, Command-Tab/Space/Q and Command-G.
+        for code in [58, 46, 55, 56, 23, 48, 49, 12, 5] {
+            let key = rdev::macos_key_from_code(code);
+            for down in [true, false] {
+                let event = Event {
+                    time: std::time::SystemTime::now(),
+                    unicode: None,
+                    event_type: if down {
+                        EventType::KeyPress(key)
+                    } else {
+                        EventType::KeyRelease(key)
+                    },
+                    platform_code: code as _,
+                    position_code: code as _,
+                    usb_hid: 0,
+                    extra_data: 0,
+                };
+                let sent = event_to_key_events(
+                    OS_LOWER_MACOS.to_owned(),
+                    &event,
+                    KeyboardMode::Map,
+                    Some(0),
+                );
+                assert_eq!(sent.len(), 1);
+                assert_eq!(sent[0].mode.enum_value(), Ok(KeyboardMode::Map));
+                assert_eq!(sent[0].chr(), code as u32);
+                assert_eq!(sent[0].down, down);
+            }
+            assert!(!TO_RELEASE.lock().unwrap().contains_key(&key));
+        }
+    }
 
     #[cfg(all(feature = "flutter", target_os = "macos"))]
     #[test]

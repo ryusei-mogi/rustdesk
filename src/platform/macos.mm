@@ -967,3 +967,63 @@ extern "C" bool MacSetPrivacyMode(bool on) {
         return TurnOffPrivacyModeInternal();
     }
 }
+
+#import <CoreAudio/CoreAudio.h>
+#include <vector>
+namespace {
+template<typename T> std::vector<T> micProps(AudioObjectID id, AudioObjectPropertySelector key) {
+    AudioObjectPropertyAddress address{key,
+        key == kAudioProcessPropertyDevices ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeGlobal,0};
+    UInt32 bytes = 0;
+    if (AudioObjectGetPropertyDataSize(id,&address,0,nullptr,&bytes) || !bytes || bytes % sizeof(T)) return {};
+    std::vector<T> result(bytes / sizeof(T));
+    if (AudioObjectGetPropertyData(id,&address,0,nullptr,&bytes,result.data())) return {};
+    result.resize(bytes / sizeof(T));
+    return result;
+}
+AudioDeviceID micDefault() {
+    auto v = micProps<AudioDeviceID>(kAudioObjectSystemObject,kAudioHardwarePropertyDefaultInputDevice);
+    return v.empty() ? 0 : v.front();
+}
+bool micSet(AudioDeviceID device) {
+    AudioObjectPropertyAddress a{kAudioHardwarePropertyDefaultInputDevice,kAudioObjectPropertyScopeGlobal,0};
+    return !AudioObjectSetPropertyData(kAudioObjectSystemObject,&a,0,nullptr,sizeof(device),&device);
+}
+}
+extern "C" uint64_t remoteMicBegin() {
+    auto old = micDefault();
+    if (!old) return 0;
+    for (auto id : micProps<AudioDeviceID>(kAudioObjectSystemObject,kAudioHardwarePropertyDevices)) {
+        auto name = micProps<CFStringRef>(id,kAudioObjectPropertyName);
+        if (name.empty() || !name.front()) continue;
+        bool match = CFEqual(name.front(),CFSTR("BlackHole 2ch"));
+        CFRelease(name.front());
+        if (match && micSet(id)) return (uint64_t(old) << 32) | id;
+    }
+    return 0;
+}
+extern "C" void remoteMicEnd(uint64_t route) {
+    if (route && micDefault() == uint32_t(route)) micSet(route >> 32);
+}
+extern "C" bool remoteMicWanted(uint64_t route) {
+    if (!route || micDefault() != uint32_t(route)) return false;
+    for (auto process : micProps<AudioObjectID>(kAudioObjectSystemObject,kAudioHardwarePropertyProcessObjectList)) {
+        auto active = micProps<UInt32>(process,kAudioProcessPropertyIsRunningInput);
+        if (active.empty() || !active.front()) continue;
+        for (auto device : micProps<AudioDeviceID>(process,kAudioProcessPropertyDevices))
+            if (device == uint32_t(route)) return true;
+    }
+    return false;
+}
+extern "C" bool remoteMicAuthorized() {
+    auto status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+    if (status == AVAuthorizationStatusNotDetermined) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {}];
+            });
+        });
+    }
+    return status == AVAuthorizationStatusAuthorized;
+}

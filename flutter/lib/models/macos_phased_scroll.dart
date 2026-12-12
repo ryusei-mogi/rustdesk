@@ -21,7 +21,6 @@ class MacPhasedScroll {
   static const _maxPendingEvents = 128;
 
   final SessionID sessionId;
-  Future<void> Function()? onDictation;
   String? _token;
   Rect? _canvas;
   List<Rect> _excluded = const [];
@@ -156,9 +155,7 @@ class MacPhasedScroll {
           break;
         case 'onMacDesktopAction':
           final action = args['action'];
-          if (action == 'dictation' && owner._captureDesktopActions) {
-            await owner.onDictation?.call();
-          } else if (action is String && owner._captureDesktopActions) {
+if (action is String && owner._captureDesktopActions) {
             owner._queueEvent({'type': 'mac_desktop_action', 'action': action});
           }
           break;

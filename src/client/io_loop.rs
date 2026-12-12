@@ -2290,6 +2290,10 @@ impl<T: InvokeUiSession> Remote<T> {
                     Some(misc::Union::AudioFormat(f)) => {
                         self.audio_sender.send(MediaData::AudioFormat(f)).ok();
                     }
+                    #[cfg(all(target_os = "macos", feature = "flutter"))]
+                    Some(misc::Union::MacMicDemand(on)) => {
+                        crate::mac_remote_mic::demand(&self.handler.get_id(), on);
+                    }
                     Some(misc::Union::ChatMessage(c)) => {
                         self.handler.new_message(c.text);
                     }

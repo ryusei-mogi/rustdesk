@@ -4254,6 +4254,18 @@ impl Connection<'_> {
                         }
                     }
                     #[cfg(target_os = "macos")]
+                    Some(misc::Union::MacMicFrame(frame)) => {
+                        if self.supports_macos_input() && self.peer_keyboard_enabled() && self.audio {
+                            if let Some(wanted) = crate::mac_remote_mic::receive(self.inner.id(), &self.ip, &frame) {
+                                let mut misc = Misc::new();
+                                misc.set_mac_mic_demand(wanted);
+                                let mut reply = Message::new();
+                                reply.set_misc(misc);
+                                self.send(reply).await;
+                            }
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
                     Some(misc::Union::MacosFullRemoteResolution(request)) => {
                         if self.supports_macos_input() && self.peer_keyboard_enabled() {
                             super::macos_full_remote_resolution::fit(self.inner.id(), &request);

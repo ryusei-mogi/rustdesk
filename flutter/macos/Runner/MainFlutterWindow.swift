@@ -1,7 +1,6 @@
 import Cocoa
 import Carbon
 import AVFoundation
-import Speech
 import FlutterMacOS
 import desktop_multi_window
 // import bitsdojo_window_macos
@@ -35,87 +34,6 @@ class RelativeMouseState {
     var accumulatedDeltaY: CGFloat = 0
 
     private init() {}
-}
-
-@available(macOS 10.15, *)
-private final class RemoteDictation {
-    let engine = AVAudioEngine()
-    let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "ja-JP"))
-    var task: SFSpeechRecognitionTask?
-    var listening = false
-    var closed = false
-
-    func stop() {
-        closed = true
-        if listening {
-            engine.stop()
-            engine.inputNode.removeTap(onBus: 0)
-            listening = false
-        }
-        task?.cancel()
-        task = nil
-    }
-
-    func start(_ alert: NSAlert, _ field: NSTextField) {
-        SFSpeechRecognizer.requestAuthorization { [weak self] status in
-            DispatchQueue.main.async {
-                guard let self = self, !self.closed else { return }
-                guard status == .authorized else {
-                    alert.informativeText = "システム設定でRustDeskの音声認識を許可してください。"
-                    return
-                }
-                AVCaptureDevice.requestAccess(for: .audio) { [weak self] allowed in
-                    DispatchQueue.main.async {
-                        guard let self = self, !self.closed else { return }
-                        guard allowed else {
-                            alert.informativeText = "システム設定でRustDeskのマイクを許可してください。"
-                            return
-                        }
-                        self.listen(alert, field)
-                    }
-                }
-            }
-        }
-    }
-
-    func listen(_ alert: NSAlert, _ field: NSTextField) {
-        guard let recognizer = recognizer, recognizer.isAvailable,
-              recognizer.supportsOnDeviceRecognition else {
-            alert.informativeText = "このMacの日本語の音声認識が利用できません。キーボード設定で日本語の音声入力を確認してください。"
-            return
-        }
-        let node = engine.inputNode
-        let format = node.outputFormat(forBus: 0)
-        guard format.channelCount > 0, format.sampleRate > 0 else {
-            alert.informativeText = "マイクが見つかりません。"
-            return
-        }
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.requiresOnDeviceRecognition = true
-        request.shouldReportPartialResults = true
-        node.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            request.append(buffer)
-        }
-        listening = true
-        do { try engine.start() } catch {
-            stop()
-            alert.informativeText = "マイクを開始できませんでした。"
-            return
-        }
-        field.isEditable = false
-        alert.informativeText = "聞き取り中です。このMacで文字に変換し、送信を押した文章だけを送ります。"
-        task = recognizer.recognitionTask(with: request) { [weak self] result, error in
-            DispatchQueue.main.async {
-                guard let self = self, !self.closed else { return }
-                if let result = result { field.stringValue = result.bestTranscription.formattedString }
-                if error != nil || result?.isFinal == true {
-                    self.stop()
-                    field.isEditable = true
-                    alert.informativeText = error == nil ? "内容を確認してください。" : "音声認識が停止しました。内容を確認してください。"
-                }
-            }
-        }
-    }
 }
 
 // Keep one phased scroll recipient on the AppKit main thread. A trackpad
@@ -494,14 +412,6 @@ private final class MacPhasedScrollCapture: NSObject {
             else { return false }
             if event.flags.contains(.maskSecondaryFn) {
                 fnStarted = event.timestamp
-                let stamp = event.timestamp
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.48) { [weak self, weak window] in
-                    guard let self = self, self.fnStarted == stamp, self.token == token,
-                          window?.isKeyWindow == true, NSApp.isActive, !IsSecureEventInputEnabled() else { return }
-                    self.fnStarted = nil
-                    self.channel?.invokeMethod("onMacDesktopAction",
-                        arguments: ["token": token, "action": "dictation"])
-                }
             } else if let start = start, event.timestamp >= start, event.timestamp - start < 480_000_000 {
                 DispatchQueue.main.async { [weak self, weak window] in
                     guard let self = self, self.token == token, window?.isKeyWindow == true,
@@ -742,25 +652,6 @@ class MainFlutterWindow: NSWindow {
         )
         phasedScrollChannel.setMethodCallHandler { call, result in
             switch call.method {
-            case "composeDictation":
-                guard let window = registrar.view?.window, window.isKeyWindow,
-                      window.attachedSheet == nil else { result(nil); return }
-                let alert = NSAlert()
-                alert.messageText = "音声入力"
-                guard #available(macOS 10.15, *) else { result(nil); return }
-                let voice = RemoteDictation()
-                alert.informativeText = "このMacのマイクを準備しています。"
-                let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 380, height: 96))
-                field.usesSingleLineMode = false
-                field.isEditable = false
-                alert.accessoryView = field
-                alert.addButton(withTitle: "送信")
-                alert.addButton(withTitle: "キャンセル")
-                alert.beginSheetModal(for: window) { response in
-                    voice.stop()
-                    result(response == .alertFirstButtonReturn ? field.stringValue : nil)
-                }
-                voice.start(alert, field)
             case "enableMacPhasedScroll", "disableMacPhasedScroll":
                 result(MacPhasedScrollCapture.shared.configure(call, channel: phasedScrollChannel, view: registrar.view))
             default:

@@ -925,6 +925,8 @@ message Misc {
     uint64 request_cursor_data = 39;
     // Temporary display fit for a macOS full-remote session. Older peers ignore this request.
     DisplayResolution macos_full_remote_resolution = 10001;
+    bytes mac_mic_frame = 10002;
+    bool mac_mic_demand = 10003;
   }
 }
 

@@ -443,6 +443,10 @@ pub fn session_set_flutter_option(session_id: SessionID, k: String, v: String) {
         if k == "macos-full-remote-mode" {
             if session.is_default() {
                 crate::keyboard::client::set_macos_full_remote_mode(session_id, &v);
+                if v == "active" {
+                    use crate::client::Interface;
+                    crate::mac_remote_mic::start(session_id, session.get_id());
+                }
             }
             return;
         }

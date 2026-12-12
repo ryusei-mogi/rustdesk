@@ -2278,6 +2278,17 @@ fn send_macos_desktop_action(session_id: SessionID, fields: &HashMap<String, Str
         return None;
     }
     let action = match fields.get("action")?.as_str() {
+        language @ ("input_abc" | "input_japanese") => {
+            use base::message_proto::{KeyEvent, KeyboardMode};
+            let mut key = KeyEvent::new();
+            key.mode = KeyboardMode::Map.into();
+            key.set_chr(if language == "input_abc" { 102 } else { 104 });
+            for down in [true, false] {
+                key.down = down;
+                session.send_key_event(&key);
+            }
+            return Some(());
+        }
         "space_left" => MacDesktopAction::MacDesktopPreviousSpace,
         "space_right" => MacDesktopAction::MacDesktopNextSpace,
         "mission_control" => MacDesktopAction::MacDesktopMissionControl,

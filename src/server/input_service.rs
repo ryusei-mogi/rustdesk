@@ -2502,6 +2502,18 @@ pub fn handle_key_(evt: &KeyEvent) {
         return;
     }
 
+    #[cfg(target_os = "macos")]
+    if evt.mode.enum_value() == Ok(KeyboardMode::Map) && matches!(evt.chr(), 102 | 104) {
+        #[link(name = "Carbon", kind = "framework")]
+        extern "C" {
+            fn macSelectRemoteInputSource(japanese: bool);
+        }
+        if evt.down {
+            unsafe { macSelectRemoteInputSource(evt.chr() == 104) };
+        }
+        return;
+    }
+
     #[cfg(target_os = "linux")]
     super::uinput::prepare_layout(evt);
 

@@ -1,5 +1,32 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
+
+extern "C" void macSelectRemoteInputSource(bool japanese) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSArray *preferred = japanese
+            ? @[@"com.google.inputmethod.Japanese.base",
+                @"com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese",
+                @"com.apple.inputmethod.Kotoeri.KanaTyping.Japanese"]
+            : @[@"com.apple.keylayout.ABC", @"com.apple.keylayout.US"];
+        CFArrayRef sources = TISCreateInputSourceList(NULL, false);
+        if (!sources) return;
+        bool selected = false;
+        for (NSString *identifier in preferred) {
+            for (CFIndex i = 0; i < CFArrayGetCount(sources); ++i) {
+                auto source = (TISInputSourceRef)CFArrayGetValueAtIndex(sources, i);
+                auto name = (CFStringRef)TISGetInputSourceProperty(source, kTISPropertyInputSourceID);
+                if (name && CFEqual(name, (__bridge CFStringRef)identifier)
+                        && TISSelectInputSource(source) == noErr) {
+                    selected = true;
+                    break;
+                }
+            }
+            if (selected) break;
+        }
+        CFRelease(sources);
+    });
+}
 #import <IOKit/hidsystem/IOHIDLib.h>
 #include <Security/Authorization.h>
 #include <Security/AuthorizationTags.h>

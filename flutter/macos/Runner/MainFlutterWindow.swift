@@ -42,7 +42,7 @@ private final class MacPhasedScrollCapture: NSObject {
     static let shared = MacPhasedScrollCapture()
 
     private enum Transaction {
-        case local, remote, remoteAwaitingMomentum
+        case local, remote, remoteAwaitingMomentum, suppressed
     }
 
     private enum Phase: Int {
@@ -62,6 +62,8 @@ private final class MacPhasedScrollCapture: NSObject {
     private var token: String?
     private var channel: FlutterMethodChannel?
     private var monitor: Any?
+    private var pendingScroll: CGPoint?
+    private var lastClickTime = -Double.infinity
     private var pinchMonitor: Any?
     private var remotePinchActive = false
     private var canvas: CGRect = .zero
@@ -127,8 +129,18 @@ private final class MacPhasedScrollCapture: NSObject {
         }
 
         if wantsScroll && monitor == nil {
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .leftMouseDown, .rightMouseDown]) { [weak self] event in
                 guard let self = self else { return event }
+                if event.type != .scrollWheel {
+                    if event.window === self.view?.window {
+                        self.lastClickTime = event.timestamp
+                        if self.transaction == .remote || self.transaction == .remoteAwaitingMomentum {
+                            self.resetTransaction()
+                            self.transaction = .suppressed
+                        }
+                    }
+                    return event
+                }
                 return self.handle(event)
             }
         }
@@ -179,6 +191,7 @@ private final class MacPhasedScrollCapture: NSObject {
     }
 
     private func resetTransaction() {
+        pendingScroll = nil
         if transaction == .remote || transaction == .remoteAwaitingMomentum, let token = token {
             channel?.invokeMethod("cancelMacPhasedScroll", arguments: ["token": token])
         }
@@ -208,6 +221,7 @@ private final class MacPhasedScrollCapture: NSObject {
                 ? .remote : .local
         }
 
+        if transaction == .suppressed { return nil }
         guard transaction == .remote || transaction == .remoteAwaitingMomentum else { return event }
         if phase == .cancelled {
             resetTransaction()
@@ -216,8 +230,26 @@ private final class MacPhasedScrollCapture: NSObject {
         // Between finger lift and momentum start, ignore unrelated unowned physical motion.
         if transaction == .remoteAwaitingMomentum && momentum == .none { return event }
 
-        let x = Double(event.scrollingDeltaX)
-        let y = Double(event.scrollingDeltaY)
+        var x = Double(event.scrollingDeltaX)
+        var y = Double(event.scrollingDeltaY)
+        var forwardedPhase = phase
+        if phase == .began { pendingScroll = CGPoint(x: 0, y: 0) }
+        if let pending = pendingScroll {
+            x += Double(pending.x)
+            y += Double(pending.y)
+            if phase == .ended || momentum != .none {
+                pendingScroll = nil
+                transaction = .suppressed
+                return nil
+            }
+            let threshold = event.timestamp - lastClickTime < 0.12 ? 5.0 : 2.0
+            if max(abs(x), abs(y)) < threshold {
+                pendingScroll = CGPoint(x: x, y: y)
+                return nil
+            }
+            pendingScroll = nil
+            forwardedPhase = .began
+        }
         if !x.isFinite || !y.isFinite {
             resetTransaction()
             return nil
@@ -227,7 +259,7 @@ private final class MacPhasedScrollCapture: NSObject {
             "token": token,
             "delta_x": min(max(x, -4096), 4096),
             "delta_y": min(max(y, -4096), 4096),
-            "phase": phase.rawValue,
+            "phase": forwardedPhase.rawValue,
             "momentum_phase": momentum.rawValue,
             "alt": flags.contains(.option),
             "ctrl": flags.contains(.control),
@@ -574,6 +606,26 @@ class MainFlutterWindow: NSWindow {
         )
         phasedScrollChannel.setMethodCallHandler { call, result in
             switch call.method {
+            case "composeDictation":
+                guard let window = registrar.view?.window, window.isKeyWindow,
+                      window.attachedSheet == nil else { result(nil); return }
+                let alert = NSAlert()
+                alert.messageText = "音声入力"
+                alert.informativeText = "このMacで音声入力し、内容を確認してから接続先へ送信します。開始しない場合は音声入力キーを押してください。"
+                let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 380, height: 54))
+                field.usesSingleLineMode = false
+                alert.accessoryView = field
+                alert.addButton(withTitle: "送信")
+                alert.addButton(withTitle: "キャンセル")
+                alert.window.initialFirstResponder = field
+                alert.beginSheetModal(for: window) { response in
+                    result(response == .alertFirstButtonReturn ? field.stringValue : nil)
+                }
+                DispatchQueue.main.async {
+                    guard window.attachedSheet === alert.window else { return }
+                    alert.window.makeFirstResponder(field)
+                    NSApp.sendAction(NSSelectorFromString("startDictation:"), to: nil, from: field)
+                }
             case "enableMacPhasedScroll", "disableMacPhasedScroll":
                 result(MacPhasedScrollCapture.shared.configure(call, channel: phasedScrollChannel, view: registrar.view))
             default:

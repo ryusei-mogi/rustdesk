@@ -501,6 +501,23 @@ class _RemotePageState extends State<RemotePage>
     }
   }
 
+  Future<void> _composeMacDictation() async {
+    _pauseMacFullRemote(leaveFullscreen: false);
+    final request = _macFullRemoteRequest;
+    await _macFullRemoteNativeWrite;
+    if (!mounted || !_isSelectedTab || request != _macFullRemoteRequest) return;
+    const channel = MethodChannel('org.rustdesk.rustdesk/macos-phased-scroll');
+    final text = await channel.invokeMethod<String>('composeDictation');
+    if (!mounted || !_isSelectedTab || request != _macFullRemoteRequest ||
+        !_macFullRemoteCanStart) return;
+    if (text != null && text.trim().isNotEmpty) {
+      await bind.sessionInputString(sessionId: sessionId, value: text);
+    }
+    if (mounted && _isSelectedTab && request == _macFullRemoteRequest) {
+      await _startMacFullRemote();
+    }
+  }
+
   Widget _buildMacFullRemoteButton(BuildContext context) {
     return Obx(() {
       final mode = _macFullRemoteMode.value;
@@ -571,6 +588,10 @@ class _RemotePageState extends State<RemotePage>
           onSelected: (action) {
             if (_macFullRemoteMode.value == _MacFullRemoteMode.active &&
                 _macFullRemoteCanStart) {
+              if (action == 'dictation') {
+                unawaited(_composeMacDictation());
+                return;
+              }
               bind.sessionSendMouse(
                 sessionId: sessionId,
                 msg: jsonEncode({'type': 'mac_desktop_action', 'action': action}),
@@ -583,6 +604,9 @@ class _RemotePageState extends State<RemotePage>
               ('space_right', 'Next desktop'),
               ('mission_control', 'Mission Control'),
               ('app_expose', 'App Exposé'),
+              ('input_abc', '英数（ABC）'),
+              ('input_japanese', 'かな（日本語）'),
+              ('dictation', '音声入力…'),
             ])
               PopupMenuItem(value: action, child: Text(translate(title))),
           ],

@@ -547,6 +547,22 @@ pub mod client {
         if super::should_block_relative_mouse_shortcut(key, is_press) {
             return None;
         }
+        // JIS Eisu and Kana select the peer's input source even in Translate mode.
+        if gs.full_remote_modes.get(&owner) == Some(&true)
+            && session.peer_platform() == "Mac OS"
+            && matches!(event.platform_code, 102 | 104)
+        {
+            if is_press {
+                let mut input = base::message_proto::KeyEvent::new();
+                input.mode = base::message_proto::KeyboardMode::Map.into();
+                input.set_chr(event.platform_code as u32);
+                input.down = true;
+                session.send_key_event(&input);
+                input.down = false;
+                session.send_key_event(&input);
+            }
+            return None;
+        }
         process_event_with_session(
             &session.get_keyboard_mode(),
             &event,

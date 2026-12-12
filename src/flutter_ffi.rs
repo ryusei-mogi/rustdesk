@@ -342,6 +342,7 @@ pub fn session_close(session_id: SessionID) {
     #[cfg(target_os = "macos")]
     crate::keyboard::client::set_macos_full_remote_mode(session_id, "off");
     if let Some(session) = sessions::remove_session_by_session_id(&session_id) {
+        sessions::close_other_connections_on_remote_desktop_window_close(&session);
         crate::keyboard::shortcuts::clear_session_state(&session_id);
         // `release_remote_keys` is not required for mobile platforms in common cases.
         // But we still call it to make the code more stable.

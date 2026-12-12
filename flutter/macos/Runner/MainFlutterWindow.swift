@@ -62,6 +62,7 @@ private final class MacPhasedScrollCapture: NSObject {
     private var token: String?
     private var channel: FlutterMethodChannel?
     private var monitor: Any?
+    private var localHotkeyMode: UnsafeMutableRawPointer?
     private var fnStarted: UInt64?
     private var scrollStart = 0.0
     private var pendingScroll: CGPoint?
@@ -93,10 +94,50 @@ private final class MacPhasedScrollCapture: NSObject {
             self, selector: #selector(windowDidResignKey(_:)),
             name: NSWindow.didResignKeyNotification, object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(windowDidBecomeKey(_:)),
+            name: NSWindow.didBecomeKeyNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(applicationDidBecomeActive(_:)),
+            name: NSApplication.didBecomeActiveNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(applicationWillResignActive(_:)),
+            name: NSApplication.willResignActiveNotification, object: nil
+        )
+    }
+
+    // Let the keyboard grab see symbolic shortcuts before the local system
+    // acts on them. Never modify the user's persistent shortcut preferences.
+    private func suspendLocalHotkeys() {
+        guard localHotkeyMode == nil, token != nil, NSApp.isActive,
+              let window = view?.window, window.isKeyWindow, window.attachedSheet == nil,
+              !IsSecureEventInputEnabled(), AXIsProcessTrusted() else { return }
+        localHotkeyMode = PushSymbolicHotKeyMode(UInt32(kHIHotKeyModeAllDisabled))
+    }
+
+    private func restoreLocalHotkeys() {
+        guard let mode = localHotkeyMode else { return }
+        localHotkeyMode = nil
+        PopSymbolicHotKeyMode(mode)
+    }
+
+    @objc private func windowDidBecomeKey(_ notification: Notification) {
+        if notification.object as? NSWindow === view?.window { suspendLocalHotkeys() }
+    }
+
+    @objc private func applicationDidBecomeActive(_ notification: Notification) {
+        suspendLocalHotkeys()
+    }
+
+    @objc private func applicationWillResignActive(_ notification: Notification) {
+        restoreLocalHotkeys()
     }
 
     @objc private func windowDidResignKey(_ notification: Notification) {
         guard let window = view?.window, notification.object as? NSWindow === window else { return }
+        restoreLocalHotkeys()
         resetTransaction()
         resetPinch()
         fnStarted = nil
@@ -167,6 +208,7 @@ private final class MacPhasedScrollCapture: NSObject {
         self.channel = channel
         self.canvas = canvas
         self.excluded = excluded
+        suspendLocalHotkeys()
         return true
     }
 
@@ -179,6 +221,7 @@ private final class MacPhasedScrollCapture: NSObject {
     }
 
     private func stop() {
+        restoreLocalHotkeys()
         stopScroll()
         stopPinch()
         stopDockSwipe()

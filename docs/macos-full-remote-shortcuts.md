@@ -30,3 +30,9 @@ handled earlier by other software are outside this guarantee.
   Verify the local keyboard is restored and the target has no stuck modifiers.
 - Resume, switch sessions and disconnect while holding a modifier. Check a
   plain click and an unmodified letter on the next session.
+
+The native full-remote canvas pushes a temporary Carbon symbolic hotkey mode
+while active and trusted. It pops the token on window or application deactivation
+and on session capture shutdown. No persistent macOS keyboard shortcuts are
+edited. Check that Command-Shift-5 opens Screenshot on the peer during capture
+and on the local Mac again after emergency release.

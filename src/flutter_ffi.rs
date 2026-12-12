@@ -2289,6 +2289,7 @@ fn send_macos_desktop_action(session_id: SessionID, fields: &HashMap<String, Str
             }
             return Some(());
         }
+        "input_toggle" => MacDesktopAction::MacDesktopToggleInput,
         "space_left" => MacDesktopAction::MacDesktopPreviousSpace,
         "space_right" => MacDesktopAction::MacDesktopNextSpace,
         "mission_control" => MacDesktopAction::MacDesktopMissionControl,

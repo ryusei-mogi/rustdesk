@@ -1,6 +1,7 @@
 import Cocoa
 import Carbon
 import AVFoundation
+import Speech
 import FlutterMacOS
 import desktop_multi_window
 // import bitsdojo_window_macos
@@ -36,6 +37,87 @@ class RelativeMouseState {
     private init() {}
 }
 
+@available(macOS 10.15, *)
+private final class RemoteDictation {
+    let engine = AVAudioEngine()
+    let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "ja-JP"))
+    var task: SFSpeechRecognitionTask?
+    var listening = false
+    var closed = false
+
+    func stop() {
+        closed = true
+        if listening {
+            engine.stop()
+            engine.inputNode.removeTap(onBus: 0)
+            listening = false
+        }
+        task?.cancel()
+        task = nil
+    }
+
+    func start(_ alert: NSAlert, _ field: NSTextField) {
+        SFSpeechRecognizer.requestAuthorization { [weak self] status in
+            DispatchQueue.main.async {
+                guard let self = self, !self.closed else { return }
+                guard status == .authorized else {
+                    alert.informativeText = "システム設定でRustDeskの音声認識を許可してください。"
+                    return
+                }
+                AVCaptureDevice.requestAccess(for: .audio) { [weak self] allowed in
+                    DispatchQueue.main.async {
+                        guard let self = self, !self.closed else { return }
+                        guard allowed else {
+                            alert.informativeText = "システム設定でRustDeskのマイクを許可してください。"
+                            return
+                        }
+                        self.listen(alert, field)
+                    }
+                }
+            }
+        }
+    }
+
+    func listen(_ alert: NSAlert, _ field: NSTextField) {
+        guard let recognizer = recognizer, recognizer.isAvailable,
+              recognizer.supportsOnDeviceRecognition else {
+            alert.informativeText = "このMacの日本語の音声認識が利用できません。キーボード設定で日本語の音声入力を確認してください。"
+            return
+        }
+        let node = engine.inputNode
+        let format = node.outputFormat(forBus: 0)
+        guard format.channelCount > 0, format.sampleRate > 0 else {
+            alert.informativeText = "マイクが見つかりません。"
+            return
+        }
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.requiresOnDeviceRecognition = true
+        request.shouldReportPartialResults = true
+        node.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            request.append(buffer)
+        }
+        listening = true
+        do { try engine.start() } catch {
+            stop()
+            alert.informativeText = "マイクを開始できませんでした。"
+            return
+        }
+        field.isEditable = false
+        alert.informativeText = "聞き取り中です。このMacで文字に変換し、送信を押した文章だけを送ります。"
+        task = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            DispatchQueue.main.async {
+                guard let self = self, !self.closed else { return }
+                if let result = result { field.stringValue = result.bestTranscription.formattedString }
+                if error != nil || result?.isFinal == true {
+                    self.stop()
+                    field.isEditable = true
+                    alert.informativeText = error == nil ? "内容を確認してください。" : "音声認識が停止しました。内容を確認してください。"
+                }
+            }
+        }
+    }
+}
+
 // Keep one phased scroll recipient on the AppKit main thread. A trackpad
 // transaction keeps its initial destination through the momentum tail.
 private final class MacPhasedScrollCapture: NSObject {
@@ -62,6 +144,8 @@ private final class MacPhasedScrollCapture: NSObject {
     private var token: String?
     private var channel: FlutterMethodChannel?
     private var monitor: Any?
+    private var fnStarted: UInt64?
+    private var scrollStart = 0.0
     private var pendingScroll: CGPoint?
     private var lastClickTime = -Double.infinity
     private var pinchMonitor: Any?
@@ -97,6 +181,7 @@ private final class MacPhasedScrollCapture: NSObject {
         guard let window = view?.window, notification.object as? NSWindow === window else { return }
         resetTransaction()
         resetPinch()
+        fnStarted = nil
         dockSwipe = nil
     }
 
@@ -129,7 +214,7 @@ private final class MacPhasedScrollCapture: NSObject {
         }
 
         if wantsScroll && monitor == nil {
-            monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .leftMouseDown, .rightMouseDown]) { [weak self] event in
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .leftMouseDown, .rightMouseDown, .leftMouseUp, .rightMouseUp]) { [weak self] event in
                 guard let self = self else { return event }
                 if event.type != .scrollWheel {
                     if event.window === self.view?.window {
@@ -210,14 +295,26 @@ private final class MacPhasedScrollCapture: NSObject {
 
         let phase = Phase(event.phase)
         let momentum = Phase(event.momentumPhase)
-        if phase == .mayBegin || (phase == .none && momentum == .none) { return event }
+        let point = event.window == nil
+            ? window.convertPoint(fromScreen: NSEvent.mouseLocation) : event.locationInWindow
+        let overCanvas = isRemotePoint(point, view: view)
+        let nearClick = event.timestamp - lastClickTime < 0.16
+        let pressed = NSEvent.pressedMouseButtons & 3 != 0
+        if phase == .mayBegin { return overCanvas ? nil : event }
+        if phase == .none && momentum == .none {
+            return overCanvas && (pressed || nearClick ||
+                max(abs(event.scrollingDeltaX), abs(event.scrollingDeltaY)) < 3) ? nil : event
+        }
+        if overCanvas && (pressed || (nearClick && phase == .began)) {
+            resetTransaction()
+            transaction = .suppressed
+            return nil
+        }
 
         if phase == .began {
             resetTransaction()
-            let point = event.window == nil
-                ? window.convertPoint(fromScreen: NSEvent.mouseLocation)
-                : event.locationInWindow
-            transaction = isRemotePoint(point, view: view)
+            scrollStart = event.timestamp
+            transaction = overCanvas
                 ? .remote : .local
         }
 
@@ -242,7 +339,8 @@ private final class MacPhasedScrollCapture: NSObject {
                 transaction = .suppressed
                 return nil
             }
-            let threshold = event.timestamp - lastClickTime < 0.12 ? 5.0 : 2.0
+            // A slight two-finger movement often precedes the button event.
+            let threshold = event.timestamp - scrollStart < 0.075 ? 14.0 : 4.0
             if max(abs(x), abs(y)) < threshold {
                 pendingScroll = CGPoint(x: x, y: y)
                 return nil
@@ -338,10 +436,14 @@ private final class MacPhasedScrollCapture: NSObject {
 
     private func startDockSwipe() {
         let version = ProcessInfo.processInfo.operatingSystemVersion
-        guard version.majorVersion == 27, version.minorVersion == 2 else { return }
+        var mask: CGEventMask = version.majorVersion == 27 && version.minorVersion == 2
+            ? Self.gestureEventMask : 0
+        for type: CGEventType in [.flagsChanged, .keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel] {
+            mask |= CGEventMask(1) << type.rawValue
+        }
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-            eventsOfInterest: Self.gestureEventMask, callback: { _, type, event, context in
+            eventsOfInterest: mask, callback: { _, type, event, context in
                 guard let context = context else { return Unmanaged.passUnretained(event) }
                 let capture = Unmanaged<MacPhasedScrollCapture>.fromOpaque(context).takeUnretainedValue()
                 return capture.handleDockSwipe(type, event: event) ? nil : Unmanaged.passUnretained(event)
@@ -361,6 +463,7 @@ private final class MacPhasedScrollCapture: NSObject {
     }
 
     private func stopDockSwipe() {
+        fnStarted = nil
         dockSwipe = nil
         if let tap = dockTap {
             CGEvent.tapEnable(tap: tap, enable: false)
@@ -376,9 +479,42 @@ private final class MacPhasedScrollCapture: NSObject {
     private func handleDockSwipe(_ type: CGEventType, event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             dockSwipe = nil
+            fnStarted = nil
             if let tap = dockTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
+            return false
+        }
+        if type == .flagsChanged && event.getIntegerValueField(.keyboardEventKeycode) == 63 {
+            let start = fnStarted
+            fnStarted = nil
+            guard let token = token, let window = view?.window, window.isKeyWindow,
+                  NSApp.isActive, window.attachedSheet == nil, !IsSecureEventInputEnabled(),
+                  event.flags.intersection([.maskControl, .maskAlternate, .maskCommand, .maskShift]).isEmpty
+            else { return false }
+            if event.flags.contains(.maskSecondaryFn) {
+                fnStarted = event.timestamp
+                let stamp = event.timestamp
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.48) { [weak self, weak window] in
+                    guard let self = self, self.fnStarted == stamp, self.token == token,
+                          window?.isKeyWindow == true, NSApp.isActive, !IsSecureEventInputEnabled() else { return }
+                    self.fnStarted = nil
+                    self.channel?.invokeMethod("onMacDesktopAction",
+                        arguments: ["token": token, "action": "dictation"])
+                }
+            } else if let start = start, event.timestamp >= start, event.timestamp - start < 480_000_000 {
+                DispatchQueue.main.async { [weak self, weak window] in
+                    guard let self = self, self.token == token, window?.isKeyWindow == true,
+                          self.view?.window === window, !IsSecureEventInputEnabled() else { return }
+                    self.channel?.invokeMethod("onMacDesktopAction",
+                        arguments: ["token": token, "action": "input_toggle"])
+                }
+            }
+            return true
+        }
+        if type == .flagsChanged || type == .keyDown || type == .leftMouseDown ||
+            type == .rightMouseDown || type == .scrollWheel {
+            fnStarted = nil
             return false
         }
         // The WindowServer can deliver DockControl through a gesture alias.
@@ -611,21 +747,20 @@ class MainFlutterWindow: NSWindow {
                       window.attachedSheet == nil else { result(nil); return }
                 let alert = NSAlert()
                 alert.messageText = "音声入力"
-                alert.informativeText = "このMacで音声入力し、内容を確認してから接続先へ送信します。開始しない場合は音声入力キーを押してください。"
-                let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 380, height: 54))
+                guard #available(macOS 10.15, *) else { result(nil); return }
+                let voice = RemoteDictation()
+                alert.informativeText = "このMacのマイクを準備しています。"
+                let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 380, height: 96))
                 field.usesSingleLineMode = false
+                field.isEditable = false
                 alert.accessoryView = field
                 alert.addButton(withTitle: "送信")
                 alert.addButton(withTitle: "キャンセル")
-                alert.window.initialFirstResponder = field
                 alert.beginSheetModal(for: window) { response in
+                    voice.stop()
                     result(response == .alertFirstButtonReturn ? field.stringValue : nil)
                 }
-                DispatchQueue.main.async {
-                    guard window.attachedSheet === alert.window else { return }
-                    alert.window.makeFirstResponder(field)
-                    NSApp.sendAction(NSSelectorFromString("startDictation:"), to: nil, from: field)
-                }
+                voice.start(alert, field)
             case "enableMacPhasedScroll", "disableMacPhasedScroll":
                 result(MacPhasedScrollCapture.shared.configure(call, channel: phasedScrollChannel, view: registrar.view))
             default:

@@ -462,6 +462,12 @@ class InputModel {
   int _pressedMouseButtons = 0;
   Offset lastMousePos = Offset.zero;
   int _lastWheelTsUs = 0;
+  Duration? _lastMacClick;
+  bool _nearMacClick(PointerEvent event) {
+    final click = _lastMacClick;
+    return isMacOS && peerPlatform == kPeerPlatformMacOS && click != null &&
+        (event.timeStamp - click).abs() < const Duration(milliseconds: 160);
+  }
 
   // Wheel acceleration thresholds.
   static const int _wheelAccelFastThresholdUs = 40000; // 40ms
@@ -1691,6 +1697,10 @@ class InputModel {
       }
     }
 
+    if (_nearMacClick(e)) {
+      _trackpadLastDelta = Offset.zero;
+      return;
+    }
     var delta = e.panDelta * _trackpadSpeedInner;
     if (isMacOS && peerPlatform == kPeerPlatformWindows) {
       delta *= _trackpadAdjustMacToWin;
@@ -1862,6 +1872,7 @@ class InputModel {
 
   void onPointDownImage(PointerDownEvent e) {
     if (_macFullRemotePaused) return;
+    if (isMacOS) _lastMacClick = e.timeStamp;
     debugPrint("onPointDownImage ${e.kind}");
     _stopFling = true;
     if (isDesktop) _queryOtherWindowCoords = true;
@@ -1908,6 +1919,7 @@ class InputModel {
 
   void onPointUpImage(PointerUpEvent e) {
     if (_macFullRemotePaused) return;
+    if (isMacOS) _lastMacClick = e.timeStamp;
     if (isDesktop) _queryOtherWindowCoords = false;
     if (isViewOnly && !showMyCursor) return;
     if (isViewCamera) return;
@@ -2012,6 +2024,7 @@ class InputModel {
     if (isViewOnly) return;
     if (isViewCamera) return;
     if (e is PointerScrollEvent) {
+      if (_nearMacClick(e)) return;
       final rawDx = e.scrollDelta.dx;
       final rawDy = e.scrollDelta.dy;
       final dominantDelta = rawDx.abs() > rawDy.abs() ? rawDx.abs() : rawDy.abs();

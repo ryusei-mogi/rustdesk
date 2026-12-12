@@ -173,7 +173,7 @@ class _RemotePageState extends State<RemotePage>
           widget.tabController?.state.listen(_onMacOSTabStateChanged);
       _ffi.inputModel.onMacFullRemoteRelease = _pauseMacFullRemote;
       _ffi.ffiModel.addListener(_syncMacOSKeyboardGrab);
-      _macPhasedScroll = MacPhasedScroll(sessionId);
+      _macPhasedScroll = MacPhasedScroll(sessionId)..onDictation = _composeMacDictation;
       HardwareKeyboard.instance.addHandler(_handleMacFullRemoteEscape);
     }
     Get.put<FFI>(_ffi, tag: widget.id);

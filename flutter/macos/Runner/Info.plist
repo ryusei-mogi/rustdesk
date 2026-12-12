@@ -43,6 +43,8 @@
 	<string>MainMenu</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Capture video from the camera for the purpose of remote camera viewing.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>このMacで日本語を文字に変換し、確認した文章を接続先へ送ります。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Record the sound from microphone for the purpose of the remote desktop.</string>
 	<key>NSPrincipalClass</key>

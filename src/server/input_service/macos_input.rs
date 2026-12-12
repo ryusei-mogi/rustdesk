@@ -56,6 +56,7 @@ pub(in crate::server) struct MacInput {
 enum MacInputEvent {
     Scroll(ScrollEvent),
     Pinch(PinchEvent),
+    ToggleInput,
     DesktopAction { action: MacDesktopAction, key: u16 },
 }
 
@@ -112,6 +113,9 @@ impl MacInputSession {
         action: EnumOrUnknown<MacDesktopAction>,
     ) -> Option<MacInput> {
         let action = action.enum_value().ok()?;
+        if action == MacDesktopAction::MacDesktopToggleInput {
+            return self.queue(conn, MacInputEvent::ToggleInput);
+        }
         let key = desktop_action_key(action)?;
         self.queue(conn, MacInputEvent::DesktopAction { action, key })
     }
@@ -190,6 +194,12 @@ impl MacInput {
                 return;
             }
             match self.event {
+                MacInputEvent::ToggleInput => {
+                    extern "C" {
+                        fn macToggleRemoteInputSource();
+                    }
+                    unsafe { macToggleRemoteInputSource() };
+                }
                 MacInputEvent::Scroll(event) => self.post_scroll(event),
                 MacInputEvent::Pinch(event) => self.post_pinch(event),
                 MacInputEvent::DesktopAction { action, key } => {
@@ -295,7 +305,7 @@ impl Drop for MacInput {
 fn desktop_action_key(action: MacDesktopAction) -> Option<u16> {
     use MacDesktopAction::*;
     match action {
-        MacDesktopNone => None,
+        MacDesktopNone | MacDesktopToggleInput => None,
         MacDesktopPreviousSpace => Some(KeyCode::LEFT_ARROW),
         MacDesktopNextSpace => Some(KeyCode::RIGHT_ARROW),
         MacDesktopMissionControl => Some(KeyCode::UP_ARROW),
@@ -621,8 +631,9 @@ mod tests {
     fn desktop_action_whitelist_maps_only_control_arrow_shortcuts() {
         use MacDesktopAction::*;
         assert_eq!(desktop_action_key(MacDesktopNone), None);
+        assert_eq!(desktop_action_key(MacDesktopToggleInput), None);
         assert!(Arc::new(MacInputSession::default())
-            .desktop_action(1, EnumOrUnknown::from_i32(5))
+            .desktop_action(1, EnumOrUnknown::from_i32(6))
             .is_none());
         assert_eq!(
             desktop_action_key(MacDesktopPreviousSpace),

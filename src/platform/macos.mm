@@ -2,8 +2,17 @@
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 
-extern "C" void macSelectRemoteInputSource(bool japanese) {
+static void selectRemoteSource(bool useJapanese, bool toggle) {
     dispatch_async(dispatch_get_main_queue(), ^{
+        bool japanese = useJapanese;
+        if (toggle) {
+            auto current = TISCopyCurrentKeyboardInputSource();
+            if (!current) return;
+            auto name = (__bridge NSString *)TISGetInputSourceProperty(current, kTISPropertyInputSourceID);
+            japanese = !([name containsString:@"Japanese"] || [name containsString:@"Kotoeri"])
+                || [name hasSuffix:@".Roman"];
+            CFRelease(current);
+        }
         NSArray *preferred = japanese
             ? @[@"com.google.inputmethod.Japanese.base",
                 @"com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese",
@@ -26,6 +35,12 @@ extern "C" void macSelectRemoteInputSource(bool japanese) {
         }
         CFRelease(sources);
     });
+}
+extern "C" void macSelectRemoteInputSource(bool japanese) {
+    selectRemoteSource(japanese, false);
+}
+extern "C" void macToggleRemoteInputSource() {
+    selectRemoteSource(false, true);
 }
 #import <IOKit/hidsystem/IOHIDLib.h>
 #include <Security/Authorization.h>

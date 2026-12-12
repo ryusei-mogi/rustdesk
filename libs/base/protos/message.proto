@@ -214,6 +214,7 @@ enum MacDesktopAction {
   MacDesktopNextSpace = 2;
   MacDesktopMissionControl = 3;
   MacDesktopAppExpose = 4;
+  MacDesktopToggleInput = 5;
 }
 
 message MacDesktopActionEvent {

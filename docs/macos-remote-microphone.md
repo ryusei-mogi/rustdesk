@@ -53,3 +53,9 @@ Regression check on macOS with 48 kHz BlackHole 2ch, ffmpeg, and screen recordin
 permission: see [the CPAL test](../libs/cpal/RUSTDESK.md). The in-process 600 Hz
 signal must be below 5% of the external 930 Hz reference. Repeat a live check
 with browser playback and dictation after any change to the process layout.
+
+FineTune can output a second copy of the browser audio. When the capture
+stream starts, RustDesk excludes the running FineTune application by bundle
+identifier. Start FineTune before connecting. If it restarts during a session,
+reconnect to refresh the process list. Test with FineTune enabled and a browser
+playing audio. Check both normal listening and concurrent dictation.

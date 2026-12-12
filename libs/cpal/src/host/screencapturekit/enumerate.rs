@@ -32,7 +32,14 @@ impl Devices {
 
         let mut res = Vec::new();
         for display in sc_shareable_content.displays().iter() {
-            res.push(Device::new(display.retained()));
+            let mut device = Device::new(display.retained());
+            device.excluded_mixers = sc_shareable_content
+                .apps()
+                .iter()
+                .filter(|app| app.bundle_id().to_string() == "com.finetuneapp.FineTune")
+                .map(|app| app.retained())
+                .collect();
+            res.push(device);
         }
 
         Ok(Devices(res.into_iter()))

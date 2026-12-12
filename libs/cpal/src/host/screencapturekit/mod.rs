@@ -19,6 +19,26 @@ pub use enumerate::{
     SupportedOutputConfigs,
 };
 
+// The pinned cidre bindings expose only the window-based initializer.
+trait MixerFilter {
+    fn excluding_mixers(
+        self,
+        display: &sc::Display,
+        apps: &ns::Array<sc::RunningApp>,
+        windows: &ns::Array<sc::Window>,
+    ) -> Retained<sc::ContentFilter>;
+}
+
+impl MixerFilter for cidre::arc::A<sc::ContentFilter> {
+    #[objc::msg_send(initWithDisplay:excludingApplications:exceptingWindows:)]
+    fn excluding_mixers(
+        self,
+        display: &sc::Display,
+        apps: &ns::Array<sc::RunningApp>,
+        windows: &ns::Array<sc::Window>,
+    ) -> Retained<sc::ContentFilter>;
+}
+
 pub mod enumerate;
 mod delegate;
 
@@ -66,6 +86,7 @@ impl HostTrait for Host {
 #[derive(Clone)]
 pub struct Device {
     display: Retained<sc::Display>,
+    excluded_mixers: Vec<Retained<sc::RunningApp>>,
 }
 
 impl DeviceTrait for Device {
@@ -139,7 +160,7 @@ impl DeviceTrait for Device {
 
 impl Device {
     pub fn new(display: Retained<sc::Display>) -> Self {
-        Self { display }
+        Self { display, excluded_mixers: Vec::new() }
     }
 
     fn name(&self) -> String {
@@ -216,7 +237,13 @@ impl Device {
             cfg.set_shows_cursor(false);
         }
         let windows = ns::Array::new();
-        let filter = sc::ContentFilter::with_display_excluding_windows(&self.display, &windows);
+        let filter = if self.excluded_mixers.is_empty() {
+            sc::ContentFilter::with_display_excluding_windows(&self.display, &windows)
+        } else {
+            // Capture original applications once, excluding the local mixer's replay.
+            let apps = ns::Array::from_slice_retained(&self.excluded_mixers);
+            sc::ContentFilter::alloc().excluding_mixers(&self.display, &apps, &windows)
+        };
         let error_callback: delegate::ErrorCallback =
             std::sync::Arc::new(std::sync::Mutex::new(Box::new(error_callback)));
         // ScreenCaptureKit can stop capture while the application keeps running.

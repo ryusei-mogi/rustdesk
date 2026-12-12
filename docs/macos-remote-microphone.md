@@ -35,3 +35,21 @@ Remove the two configuration files with the session closed to disable routing.
 4. Repeat after reconnecting. Check pause, emergency release and network loss
    restore the original input. Verify a manual device selection survives release.
 5. An unconfigured peer must not change the default input or open the microphone.
+
+## Simultaneous system audio
+
+Controller microphone → server's RustDesk process → BlackHole 2ch → dictation app
+
+Browser audio → ScreenCaptureKit (excludes the server process) → controller speakers
+
+Enable audio on the controller connection. On the host, leave the ordinary RustDesk
+audio source on system sound. Never select the virtual microphone as the playback
+source. Explicit hardware voice call inputs remain available. The exclusion uses
+the server process identity, so do not move BlackHole playback to a separate process.
+It covers digital loopback. Other apps monitoring the mic and physical speaker
+pickup are independent audio paths.
+
+Regression check on macOS with 48 kHz BlackHole 2ch, ffmpeg, and screen recording
+permission: see [the CPAL test](../libs/cpal/RUSTDESK.md). The in-process 600 Hz
+signal must be below 5% of the external 930 Hz reference. Repeat a live check
+with browser playback and dictation after any change to the process layout.

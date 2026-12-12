@@ -378,8 +378,20 @@ mod cpal_impl {
     #[cfg(feature = "screencapturekit")]
     fn get_device() -> ResultType<(Device, SupportedStreamConfig)> {
         let audio_input = super::get_audio_input();
+        let paired = std::path::Path::new("/Library/Application Support/RustDesk/mic-sender")
+            .is_file();
         if !audio_input.is_empty() {
-            return get_audio_input(&audio_input);
+            let selected = get_audio_input(&audio_input)?;
+            // Keep explicit hardware voice calls. Never loop a remote microphone
+            // back to the controller, even if a missing device fell back to it.
+            if !paired || (audio_input != "BlackHole 2ch"
+                && selected.0.name().ok().as_deref() == Some(audio_input.as_str()))
+            {
+                return Ok(selected);
+            }
+        }
+        if paired && !is_screen_capture_kit_available() {
+            return Err(anyhow!("System audio capture unavailable"));
         }
         if !is_screen_capture_kit_available() {
             return get_audio_input("");
